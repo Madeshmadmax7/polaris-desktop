@@ -17,9 +17,12 @@ FONT_FAMILY = "Segoe UI"
 COMMANDS = [
     {"id": "focus25", "label": "Start 25 Min Focus Sprint", "category": "Focus", "action": "focus-25"},
     {"id": "focus50", "label": "Start 50 Min Deep Work", "category": "Focus", "action": "focus-50"},
-    {"id": "block", "label": "Block Distracting Sites", "category": "Blocking", "action": "block"},
-    {"id": "unblock", "label": "Unblock All Sites", "category": "Blocking", "action": "unblock"},
-    {"id": "stats", "label": "Show Today's Stats", "category": "Stats", "action": "stats"},
+    {"id": "focus-stop", "label": "Stop Active Focus Session", "category": "Focus", "action": "focus-stop"},
+    {"id": "block", "label": "Enable Distraction Blocker", "category": "Blocking", "action": "block"},
+    {"id": "unblock", "label": "Disable Distraction Blocker", "category": "Blocking", "action": "unblock"},
+    {"id": "pause", "label": "Pause Activity Tracking", "category": "Tracking", "action": "pause"},
+    {"id": "resume", "label": "Resume Activity Tracking", "category": "Tracking", "action": "resume"},
+    {"id": "stats", "label": "Open POLARIS Dashboard", "category": "Stats", "action": "stats"},
 ]
 
 class CommandDock(ctk.CTkToplevel):

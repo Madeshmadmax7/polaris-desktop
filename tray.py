@@ -71,28 +71,54 @@ class SystemTray:
         on_pause: Optional[Callable] = None,
         on_resume: Optional[Callable] = None,
         on_quit: Optional[Callable] = None,
+        on_focus_start: Optional[Callable[[int], None]] = None,
+        on_focus_stop: Optional[Callable] = None,
+        on_open_web: Optional[Callable] = None,
     ):
         self._on_open = on_open or (lambda: None)
         self._on_pause = on_pause or (lambda: None)
         self._on_resume = on_resume or (lambda: None)
         self._on_quit = on_quit or (lambda: None)
+        self._on_focus_start = on_focus_start
+        self._on_focus_stop = on_focus_stop
+        self._on_open_web = on_open_web
+
         self._icon: Optional[pystray.Icon] = None
         self._thread: Optional[threading.Thread] = None
         self._status = "active"
+        self._tooltip = "POLARIS Desktop Agent"
 
     def _build_menu(self) -> pystray.Menu:
         """Build the right-click context menu."""
-        return pystray.Menu(
-            pystray.MenuItem("Open LifeOS Dashboard", self._handle_open, default=True),
+        items = [
+            pystray.MenuItem("Open POLARIS Dashboard", self._handle_open, default=True),
+        ]
+        if self._on_open_web:
+            items.append(pystray.MenuItem("Open Web App", self._handle_open_web))
+
+        if self._on_focus_start or self._on_focus_stop:
+            items.append(pystray.Menu.SEPARATOR)
+        if self._on_focus_start:
+            items.append(pystray.MenuItem("Start 25m Focus", lambda i, it: self._on_focus_start(25)))
+            items.append(pystray.MenuItem("Start 50m Deep Work", lambda i, it: self._on_focus_start(50)))
+        if self._on_focus_stop:
+            items.append(pystray.MenuItem("Stop Focus Mode", lambda i, it: self._on_focus_stop()))
+
+        items.extend([
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Pause Tracking", self._handle_pause),
             pystray.MenuItem("Resume Tracking", self._handle_resume),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", self._handle_quit),
-        )
+        ])
+        return pystray.Menu(*items)
 
     def _handle_open(self, icon, item):
         self._on_open()
+
+    def _handle_open_web(self, icon, item):
+        if self._on_open_web:
+            self._on_open_web()
 
     def _handle_pause(self, icon, item):
         self._status = "paused"
@@ -111,19 +137,34 @@ class SystemTray:
     def _refresh_icon(self):
         """Update the tray icon to reflect current status."""
         if self._icon:
-            self._icon.icon = _create_icon_image(status=self._status)
+            try:
+                self._icon.icon = _create_icon_image(status=self._status)
+                self._icon.title = self._tooltip
+            except Exception:
+                pass
 
     def update_status(self, status: str):
         """Update tray icon status: 'active', 'paused', or 'error'."""
         self._status = status
         self._refresh_icon()
 
+    def update_tooltip(self, title: str):
+        """Update hover tooltip text on system tray icon."""
+        self._tooltip = (title or "POLARIS Desktop Agent")[:120]
+        if self._icon:
+            try:
+                self._icon.title = self._tooltip
+            except Exception:
+                pass
+
     def start(self):
-        """Start the system tray icon in a background thread."""
+        """Start the system tray icon in a background thread (idempotent)."""
+        if self._thread and self._thread.is_alive():
+            return
         self._icon = pystray.Icon(
-            name="LifeOS",
+            name="POLARIS",
             icon=_create_icon_image(status=self._status),
-            title="LifeOS Desktop Tracker",
+            title=self._tooltip,
             menu=self._build_menu(),
         )
         self._thread = threading.Thread(target=self._icon.run, daemon=True)
@@ -137,4 +178,5 @@ class SystemTray:
                 self._icon.stop()
             except Exception:
                 pass
+            self._icon = None
         logger.info("System tray icon stopped.")
