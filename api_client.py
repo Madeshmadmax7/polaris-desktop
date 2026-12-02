@@ -1,7 +1,9 @@
 """
 LifeOS Desktop Tracker — API Client
-Handles authentication and batch log submission to the FastAPI backend.
-Automatically re-authenticates if the token expires (HTTP 401).
+Handles authentication, batch log submission, focus session sync, and
+stats queries against the FastAPI backend.
+Automatically re-authenticates if the token expires (HTTP 401) when
+.env credentials are configured.
 """
 
 import base64
@@ -13,7 +15,13 @@ from typing import Optional
 
 import requests
 
-from config import API_BASE_URL, LIFEOS_EMAIL, LIFEOS_PASSWORD
+from config import (
+    API_BASE_URL,
+    LIFEOS_EMAIL,
+    LIFEOS_PASSWORD,
+    normalize_api_url,
+    save_settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,18 +42,67 @@ class LifeOSClient:
         self._token: Optional[str] = None
         self._user_info: dict = {}      # {"username": ..., "email": ...}
         self._user_id: Optional[str] = None
+        self._api_base_url: str = normalize_api_url(API_BASE_URL)
         self._session = requests.Session()
         self._session.headers.update({
             "Content-Type": "application/json",
-            "User-Agent": "LifeOS-Desktop-Tracker/1.0",
+            "User-Agent": "LifeOS-Desktop-Tracker/1.1",
         })
         self._load_session()
+
+    # ── Server Endpoint Management ───────────────────────────
+
+    @property
+    def api_base_url(self) -> str:
+        return self._api_base_url
+
+    @property
+    def origin_url(self) -> str:
+        return self._api_base_url[:-4] if self._api_base_url.endswith("/api") else self._api_base_url
+
+    def set_api_base_url(self, raw_url: str, persist: bool = True) -> str:
+        """Update target FastAPI backend `/api` URL dynamically without restarting."""
+        normalized = normalize_api_url(raw_url)
+        self._api_base_url = normalized
+        if persist:
+            save_settings({"api_base_url": normalized})
+        logger.info("Backend API endpoint updated to %s", normalized)
+        return normalized
+
+    def get_ws_url(self) -> Optional[str]:
+        """Build WebSocket URL (`/ws?token=...`) from active `api_base_url`."""
+        if not self._token:
+            return None
+        origin = self.origin_url
+        if origin.startswith("https://"):
+            ws_origin = "wss://" + origin[len("https://"):]
+        elif origin.startswith("http://"):
+            ws_origin = "ws://" + origin[len("http://"):]
+        else:
+            ws_origin = f"ws://{origin}"
+        return f"{ws_origin}/ws?token={self._token}"
+
+    def test_connection(self, raw_url: Optional[str] = None) -> tuple[bool, str]:
+        """Ping `/health` on target server and return `(ok, status_message)`."""
+        target_api = normalize_api_url(raw_url) if raw_url else self._api_base_url
+        origin = target_api[:-4] if target_api.endswith("/api") else target_api
+        try:
+            resp = self._session.get(f"{origin}/health", timeout=4)
+            if resp.status_code == 200:
+                return True, f"Connected ({int(resp.elapsed.total_seconds() * 1000)}ms)"
+            return False, f"HTTP {resp.status_code} from server"
+        except requests.Timeout:
+            return False, "Connection timed out — verify backend is running"
+        except requests.RequestException as e:
+            return False, f"Unreachable: {e}"
+
+    # ── Session Persistence ──────────────────────────────────
 
     def _load_session(self):
         """Load saved session token from disk if it exists."""
         if os.path.exists(SESSION_FILE):
             try:
-                with open(SESSION_FILE, "r") as f:
+                with open(SESSION_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     self._token = data.get("access_token")
                     self._user_info = data.get("user_info", {})
@@ -59,7 +116,7 @@ class LifeOSClient:
         """Save current session token to disk."""
         if self._token:
             try:
-                with open(SESSION_FILE, "w") as f:
+                with open(SESSION_FILE, "w", encoding="utf-8") as f:
                     json.dump({
                         "access_token": self._token,
                         "user_info": self._user_info,
@@ -67,7 +124,7 @@ class LifeOSClient:
                     }, f)
             except Exception as e:
                 logger.error("Failed to save session: %s", e)
-                
+
     def logout(self):
         """Clear current session and delete saved session file."""
         self._token = None
@@ -85,19 +142,16 @@ class LifeOSClient:
 
     def authenticate(self) -> bool:
         """
-        Login to the LifeOS backend and store the JWT token.
+        Login to the LifeOS backend using `.env` credentials and store the JWT token.
         Returns True on success, False on failure.
         """
         if not LIFEOS_EMAIL or not LIFEOS_PASSWORD:
-            logger.error(
-                "LIFEOS_EMAIL or LIFEOS_PASSWORD not set in .env. "
-                "Copy .env.example to .env and fill in your credentials."
-            )
+            logger.debug("Skipping auto-auth: LIFEOS_EMAIL / LIFEOS_PASSWORD not set.")
             return False
 
         try:
             resp = self._session.post(
-                f"{API_BASE_URL}/auth/login",
+                f"{self._api_base_url}/auth/login",
                 json={"email": LIFEOS_EMAIL, "password": LIFEOS_PASSWORD},
                 timeout=10,
             )
@@ -107,16 +161,15 @@ class LifeOSClient:
             if not self._token:
                 logger.error("Login succeeded but no access_token in response: %s", data)
                 return False
-            # Set on the session as a default header for all future requests
             self._session.headers.update({"Authorization": f"Bearer {self._token}"})
             self._user_info = data.get("user", {})
             self._user_id = self._extract_user_id()
+            self._save_session()
             logger.info(
                 "[OK] Authenticated as %s (%s)",
                 self._user_info.get("username", "unknown"),
                 self._user_info.get("email", ""),
             )
-            logger.debug("Token prefix: %s...", self._token[:20])
             return True
         except requests.HTTPError as e:
             logger.error("Authentication failed: %s", e.response.text if e.response else e)
@@ -131,6 +184,23 @@ class LifeOSClient:
             return self.authenticate()
         return True
 
+    def _auth_request(self, method: str, path: str, timeout: int = 10, **kwargs) -> Optional[requests.Response]:
+        """Execute an authenticated API request and retry once on 401 if .env auth succeeds."""
+        if not self._ensure_authenticated():
+            return None
+
+        url = f"{self._api_base_url}{path}"
+        headers = {"Authorization": f"Bearer {self._token}"}
+        resp = self._session.request(method, url, headers=headers, timeout=timeout, **kwargs)
+        if resp.status_code == 401 and LIFEOS_EMAIL and LIFEOS_PASSWORD:
+            logger.warning("Token expired (401) on %s, attempting re-auth...", path)
+            self._token = None
+            if not self.authenticate():
+                return resp
+            headers = {"Authorization": f"Bearer {self._token}"}
+            resp = self._session.request(method, url, headers=headers, timeout=timeout, **kwargs)
+        return resp
+
     # ── GUI-facing Methods ───────────────────────────────────
 
     def login_with_credentials(self, email: str, password: str) -> tuple[bool, str]:
@@ -140,7 +210,7 @@ class LifeOSClient:
         """
         try:
             resp = self._session.post(
-                f"{API_BASE_URL}/auth/login",
+                f"{self._api_base_url}/auth/login",
                 json={"email": email, "password": password},
                 timeout=10,
             )
@@ -157,34 +227,41 @@ class LifeOSClient:
             self._save_session()
             return True, f"Welcome, {self._user_info.get('username', 'User')}!"
         except requests.ConnectionError:
-            return False, "Cannot connect to LifeOS server. Is the backend running?"
+            return False, f"Cannot reach {self._api_base_url}. Is the backend running?"
         except requests.RequestException as e:
             return False, f"Login failed: {e}"
+
+    def check_session_status(self) -> str:
+        """
+        Check saved JWT against `/auth/me`.
+        Returns `'valid'`, `'unauthorized'` (clears stored session), or `'offline'`.
+        """
+        if not self._token:
+            return "unauthorized"
+
+        try:
+            resp = self._session.get(
+                f"{self._api_base_url}/auth/me",
+                headers={"Authorization": f"Bearer {self._token}"},
+                timeout=4,
+            )
+            if resp.status_code == 200:
+                self._user_info = resp.json()
+                self._save_session()
+                return "valid"
+            if resp.status_code in (401, 403):
+                self.logout()
+                return "unauthorized"
+            return "offline"
+        except requests.RequestException:
+            return "offline"
 
     def verify_session(self) -> bool:
         """
         Verify if the currently loaded session token is valid by pinging /auth/me.
-        If valid, returns True. If invalid/expired, clears session and returns False.
+        Only clears saved credentials on explicit 401/403 (keeps token when server is offline).
         """
-        if not self._token:
-            return False
-            
-        try:
-            resp = self._session.get(f"{API_BASE_URL}/auth/me", timeout=5)
-            if resp.status_code == 200:
-                self._user_info = resp.json()
-                self._save_session()
-                return True
-            else:
-                self.logout()
-                return False
-        except requests.RequestException:
-            # If server is unreachable but we have a token, we could optionally allow offline usage.
-            # But let's be strict or assume False if we can't verify.
-            # Actually, to prevent breaking login when backend is briefly down,
-            # we can return True if it's a connection error, but for safety, return False.
-            # Let's return False so they have to login if offline (or if we can't reach the server).
-            return False
+        return self.check_session_status() == "valid"
 
     @property
     def user_info(self) -> dict:
@@ -206,7 +283,6 @@ class LifeOSClient:
             return None
         try:
             payload_b64 = self._token.split(".")[1]
-            # Fix padding
             payload_b64 += "=" * (4 - len(payload_b64) % 4)
             payload = json.loads(base64.b64decode(payload_b64))
             return payload.get("sub")
@@ -222,56 +298,27 @@ class LifeOSClient:
         if not self._ensure_authenticated() or not self._user_id:
             return None, False
 
-        auth_headers = {"Authorization": f"Bearer {self._token}"}
-
         try:
-            resp = self._session.get(
-                f"{API_BASE_URL}/tracking/blocked-apps",
-                headers=auth_headers,
-                timeout=5,
-            )
-            if resp.status_code == 401:
-                self._token = None
-                if not self.authenticate():
-                    return None
-                auth_headers = {"Authorization": f"Bearer {self._token}"}
-                resp = self._session.get(
-                    f"{API_BASE_URL}/tracking/blocked-apps",
-                    headers=auth_headers,
-                    timeout=5,
-                )
+            resp = self._auth_request("GET", "/tracking/blocked-apps", timeout=5)
+            if resp is None:
+                return None, False
             resp.raise_for_status()
             data = resp.json()
-            return data.get("blocked_apps", []), data.get("focus_mode_active", False)
+            return data.get("blocked_apps", []), bool(data.get("focus_mode_active", False))
         except Exception as e:
             logger.debug("Failed to fetch blocked apps: %s", e)
             return None, False
 
-    def start_focus_session(self, duration_minutes: int) -> bool:
+    def start_focus_session(self, duration_minutes: int, preset_label: Optional[str] = None) -> bool:
         """Start a focus session of given duration on the backend."""
-        if not self._ensure_authenticated():
-            return False
-
-        auth_headers = {"Authorization": f"Bearer {self._token}"}
-        payload = {"duration_minutes": duration_minutes}
+        payload = {
+            "duration_minutes": duration_minutes,
+            "preset_label": preset_label or f"{duration_minutes} min",
+        }
         try:
-            resp = self._session.post(
-                f"{API_BASE_URL}/productivity/focus-session/start",
-                json=payload,
-                headers=auth_headers,
-                timeout=10,
-            )
-            if resp.status_code == 401:
-                self._token = None
-                if not self.authenticate():
-                    return False
-                auth_headers = {"Authorization": f"Bearer {self._token}"}
-                resp = self._session.post(
-                    f"{API_BASE_URL}/productivity/focus-session/start",
-                    json=payload,
-                    headers=auth_headers,
-                    timeout=10,
-                )
+            resp = self._auth_request("POST", "/productivity/focus-session/start", timeout=10, json=payload)
+            if resp is None:
+                return False
             resp.raise_for_status()
             logger.info("Started focus session for %d minutes", duration_minutes)
             return True
@@ -281,31 +328,58 @@ class LifeOSClient:
 
     def stop_focus_session(self) -> bool:
         """Stop an active focus session on the backend."""
-        if not self._ensure_authenticated():
-            return False
-
-        auth_headers = {"Authorization": f"Bearer {self._token}"}
         try:
-            resp = self._session.post(
-                f"{API_BASE_URL}/productivity/focus-session/stop",
-                headers=auth_headers,
-                timeout=10,
-            )
-            if resp.status_code == 401:
-                self._token = None
-                if not self.authenticate():
-                    return False
-                auth_headers = {"Authorization": f"Bearer {self._token}"}
-                resp = self._session.post(
-                    f"{API_BASE_URL}/productivity/focus-session/stop",
-                    headers=auth_headers,
-                    timeout=10,
-                )
+            resp = self._auth_request("POST", "/productivity/focus-session/stop", timeout=10)
+            if resp is None:
+                return False
             resp.raise_for_status()
             logger.info("Stopped focus session")
             return True
         except Exception as e:
             logger.error("Failed to stop focus session: %s", e)
+            return False
+
+    def get_today_summary(self) -> Optional[dict]:
+        """Fetch today's combined cross-device productivity summary."""
+        try:
+            resp = self._auth_request("GET", "/productivity/today", timeout=6)
+            if resp is None:
+                return None
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as e:
+            logger.debug("Failed to fetch today summary: %s", e)
+            return None
+
+    def get_streak(self) -> Optional[dict]:
+        """Fetch current learning/focus streak from backend."""
+        try:
+            resp = self._auth_request("GET", "/productivity/streak", timeout=6)
+            if resp is None:
+                return None
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as e:
+            logger.debug("Failed to fetch streak: %s", e)
+            return None
+
+    def set_app_category(self, app_name: str, category: str) -> bool:
+        """Persist a custom app classification override (`productive|neutral|distracting`)."""
+        if category not in ("productive", "neutral", "distracting"):
+            return False
+        payload = {
+            "domain_pattern": f"desktop://{app_name}",
+            "category": category,
+        }
+        try:
+            resp = self._auth_request("POST", "/tracking/categories", timeout=6, json=payload)
+            if resp is None:
+                return False
+            resp.raise_for_status()
+            logger.info("Updated category for %s -> %s", app_name, category)
+            return True
+        except Exception as e:
+            logger.error("Failed to update category for '%s': %s", app_name, e)
             return False
 
     # ── Batch Submission ─────────────────────────────────────
@@ -321,21 +395,24 @@ class LifeOSClient:
           - duration_seconds (int)
           - is_active (bool):     False if user was idle during this session
           - category (str):       "productive" | "distracting" | "neutral"
-          - timestamp (datetime): UTC start time of the session
+          - timestamp (datetime | ISO str): UTC start time of the session
 
         Returns True if the batch was accepted, False otherwise.
         """
         if not sessions:
             return True
 
-        if not self._ensure_authenticated():
-            return False
-
-        # Map internal session dicts to TrackingLogCreate schema
         logs = []
         for s in sessions:
             app_name = s.get("application", s.get("process", "Unknown"))
             domain = f"desktop://{app_name}"
+            ts_val = s.get("timestamp")
+            if isinstance(ts_val, datetime):
+                ts_iso = ts_val.isoformat()
+            elif isinstance(ts_val, str) and ts_val:
+                ts_iso = ts_val
+            else:
+                ts_iso = datetime.now(timezone.utc).isoformat()
 
             logs.append({
                 "domain": domain,
@@ -347,41 +424,15 @@ class LifeOSClient:
                 # yt_classification is repurposed to pre-classify desktop apps,
                 # bypassing the backend's domain-based category lookup.
                 "yt_classification": s.get("category", "neutral"),
-                "timestamp": s["timestamp"].isoformat()
-                if isinstance(s.get("timestamp"), datetime)
-                else datetime.now(timezone.utc).isoformat(),
+                "timestamp": ts_iso,
             })
 
         payload = {"logs": logs}
 
-        # Explicitly inject token on every request — most reliable approach.
-        # The session-level header is a fallback; this per-request header wins.
-        auth_headers = {"Authorization": f"Bearer {self._token}"}
-
-        logger.debug("Flushing %d sessions | token present: %s", len(logs), bool(self._token))
-
         try:
-            resp = self._session.post(
-                f"{API_BASE_URL}/tracking/batch",
-                json=payload,
-                headers=auth_headers,
-                timeout=15,
-            )
-
-            # Token expired — re-authenticate and retry once
-            if resp.status_code == 401:
-                logger.warning("Token expired (401), re-authenticating...")
-                self._token = None
-                if not self.authenticate():
-                    return False
-                auth_headers = {"Authorization": f"Bearer {self._token}"}
-                resp = self._session.post(
-                    f"{API_BASE_URL}/tracking/batch",
-                    json=payload,
-                    headers=auth_headers,
-                    timeout=15,
-                )
-
+            resp = self._auth_request("POST", "/tracking/batch", timeout=15, json=payload)
+            if resp is None:
+                return False
             resp.raise_for_status()
             result = resp.json()
             ingested = result.get("ingested", 0)
@@ -402,39 +453,16 @@ class LifeOSClient:
         Dynamically classify an unknown application via the AI backend.
         Returns: "productive", "distracting", or "neutral"
         """
-        if not self._ensure_authenticated():
-            return "neutral"
-
         payload = {
             "app_name": app_name,
-            "window_title": window_title
+            "window_title": window_title,
         }
-
-        auth_headers = {"Authorization": f"Bearer {self._token}"}
-        
         try:
-            resp = self._session.post(
-                f"{API_BASE_URL}/tracking/classify-app",
-                json=payload,
-                headers=auth_headers,
-                timeout=5,
-            )
-
-            if resp.status_code == 401:
-                self._token = None
-                if not self.authenticate():
-                    return "neutral"
-                auth_headers = {"Authorization": f"Bearer {self._token}"}
-                resp = self._session.post(
-                    f"{API_BASE_URL}/tracking/classify-app",
-                    json=payload,
-                    headers=auth_headers,
-                    timeout=5,
-                )
-
+            resp = self._auth_request("POST", "/tracking/classify-app", timeout=5, json=payload)
+            if resp is None:
+                return "neutral"
             resp.raise_for_status()
             return resp.json().get("category", "neutral")
-            
         except Exception as e:
             logger.error("Failed to dynamically classify app '%s': %s", app_name, e)
             return "neutral"
