@@ -42,6 +42,7 @@ class LifeOSClient:
         self._token: Optional[str] = None
         self._user_info: dict = {}      # {"username": ..., "email": ...}
         self._user_id: Optional[str] = None
+        self._logged_out_explicitly: bool = False
         self._api_base_url: str = normalize_api_url(API_BASE_URL)
         self._session = requests.Session()
         self._session.headers.update({
@@ -127,6 +128,7 @@ class LifeOSClient:
 
     def logout(self):
         """Clear current session and delete saved session file."""
+        self._logged_out_explicitly = True
         self._token = None
         self._user_info = {}
         self._user_id = None
@@ -145,8 +147,8 @@ class LifeOSClient:
         Login to the LifeOS backend using `.env` credentials and store the JWT token.
         Returns True on success, False on failure.
         """
-        if not LIFEOS_EMAIL or not LIFEOS_PASSWORD:
-            logger.debug("Skipping auto-auth: LIFEOS_EMAIL / LIFEOS_PASSWORD not set.")
+        if self._logged_out_explicitly or not LIFEOS_EMAIL or not LIFEOS_PASSWORD:
+            logger.debug("Skipping auto-auth: signed out or .env credentials not set.")
             return False
 
         try:
@@ -221,6 +223,7 @@ class LifeOSClient:
             self._token = data.get("access_token")
             if not self._token:
                 return False, "Login succeeded but no token received."
+            self._logged_out_explicitly = False
             self._session.headers.update({"Authorization": f"Bearer {self._token}"})
             self._user_info = data.get("user", {})
             self._user_id = self._extract_user_id()

@@ -1,45 +1,51 @@
 """
 LifeOS Desktop Agent — GUI Application
-Premium dark-themed desktop app matching the POLARIS web frontend.
-Built with CustomTkinter.
+Dark-themed desktop companion matching the POLARIS web & mobile ecosystem.
+Built with CustomTkinter, system tray controls, WebSocket sync, and Focus Shield.
 """
 
+import ctypes
 import os
 import sys
 import threading
-import time
-import tkinter as tk
-import ctypes
-
+import webbrowser
+import winreg
 import customtkinter as ctk
 from PIL import Image, ImageDraw
+import keyboard
 
 from api_client import LifeOSClient
-from blocker import AppBlocker
 from block_overlay import set_app_root
+from blocker import AppBlocker
+from command_dock import CommandDock
+from config import APP_VERSION, load_settings
+from dialogs import AppRulesDialog, ServerConfigDialog
 from main import TrackingEngine
 from tray import SystemTray
-from command_dock import CommandDock
-import keyboard
+from ws_client import PolarisWSClient
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("dark-blue")
 
-BG          = "#000000"
-PANEL       = "#0a0a0a"
-CARD        = "#111111"
+BG = "#000000"
+PANEL = "#0a0a0a"
+CARD = "#111111"
 CARD_BORDER = "#1a1a1a"
-ACCENT      = "#ffffff"
+ACCENT = "#ffffff"
 TEXT_PRIMARY = "#ffffff"
-TEXT_MUTED   = "#71717a"   # zinc-500
-TEXT_DIM     = "#3f3f46"   # zinc-700
-GREEN        = "#22c55e"
-RED          = "#ef4444"
-NEUTRAL_CLR  = "#71717a"
-INPUT_BG     = "#0d0d0d"
+TEXT_MUTED = "#71717a"
+TEXT_DIM = "#52525b"
+GREEN = "#22c55e"
+AMBER = "#facc15"
+RED = "#ef4444"
+NEUTRAL_CLR = "#71717a"
+INPUT_BG = "#0d0d0d"
 INPUT_BORDER = "#1a1a1a"
 
-FONT_FAMILY = "Segoe UI"  # Fallback for Outfit; looks great on Windows
+FONT_FAMILY = "Segoe UI"
+STARTUP_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_APP_NAME = "POLARISDesktopAgent"
+CATEGORY_ORDER = ["productive", "neutral", "distracting"]
 
 
 def _make_round_icon(size=128):
@@ -51,6 +57,38 @@ def _make_round_icon(size=128):
     return img
 
 
+def _startup_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    return f'"{sys.executable}" "{os.path.abspath(__file__)}"'
+
+
+def _is_startup_enabled() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_KEY, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, STARTUP_APP_NAME)
+            return bool(val)
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return False
+
+
+def _set_startup_enabled(enabled: bool) -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, STARTUP_APP_NAME, 0, winreg.REG_SZ, _startup_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, STARTUP_APP_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception:
+        return False
+
+
 # ══════════════════════════════════════════════════════════════
 #  MAIN APPLICATION
 # ══════════════════════════════════════════════════════════════
@@ -60,131 +98,250 @@ class LifeOSApp(ctk.CTk):
         super().__init__()
 
         self.title("POLARIS — Desktop Agent")
-        self.geometry("550x850")
-        self.minsize(500, 750)
+        self.geometry("580x880")
+        self.minsize(520, 760)
         self.resizable(True, True)
         self.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
 
-        # Set icon
         icon = _make_round_icon()
         self._photo = ctk.CTkImage(light_image=icon, dark_image=icon, size=(32, 32))
 
-        # Core services
         self.client = LifeOSClient()
-        self.blocker = AppBlocker(api_client=self.client)
-        self.engine = TrackingEngine(client=self.client, blocker=self.blocker)
+        self.blocker = AppBlocker(
+            api_client=self.client,
+            on_focus_change=self._on_blocker_focus_change,
+        )
+        self.engine = TrackingEngine(
+            client=self.client,
+            blocker=self.blocker,
+            on_flush=self._schedule_today_refresh,
+        )
+        self.ws_client = PolarisWSClient(
+            api_client=self.client,
+            on_focus_start=self._on_ws_focus_start,
+            on_focus_stop=self._on_ws_focus_stop,
+            on_blocked_sync=lambda domains: self.blocker.apply_remote_blocked_sync(domains),
+            on_rules_changed=lambda: self.blocker._fetch_blocked_list(),
+        )
         self.tray = SystemTray(
             on_open=self._show_window,
-            on_pause=lambda: self.engine.pause(),
-            on_resume=lambda: self.engine.resume(),
+            on_pause=self._pause_from_external,
+            on_resume=self._resume_from_external,
             on_quit=self._quit,
+            on_focus_start=lambda mins: self.after(0, lambda: self.start_focus(mins)),
+            on_focus_stop=lambda: self.after(0, self.stop_focus),
+            on_open_web=self._open_web_app,
         )
 
         self._current_frame = None
+        self.today_summary: dict | None = None
+        self.streak_info: dict | None = None
 
-        # Register root for block overlay (thread-safe)
         set_app_root(self)
-
-        # Initialize Command Dock
         self.command_dock = CommandDock(self, self._handle_dock_command)
-        
-        # Register global hotkey
+
         try:
-            keyboard.add_hotkey('alt+space', self._on_hotkey)
+            keyboard.add_hotkey("alt+space", self._on_hotkey)
         except Exception as e:
             print("Warning: Failed to bind alt+space hotkey:", e)
 
-        # Auto-login check
-        if self.client.verify_session():
+        # Verify session in background so window appears instantly
+        self._show_loading()
+        threading.Thread(target=self._bootstrap_session, daemon=True).start()
+
+    def _safe_after(self, fn):
+        try:
+            if self.winfo_exists():
+                self.after(0, fn)
+        except Exception:
+            pass
+
+    def _bootstrap_session(self):
+        status = self.client.check_session_status()
+        self._safe_after(lambda: self._on_bootstrap_result(status))
+
+    def _on_bootstrap_result(self, status: str):
+        if not self.winfo_exists():
+            return
+        if status == "valid":
             self._check_admin_and_proceed()
+        elif status == "offline" and self.client.is_authenticated:
+            self._switch(LoginScreen, offline_session=True)
         else:
             self._show_login()
 
     def _on_hotkey(self):
-        # Must be called on the main thread
-        self.after(0, self.command_dock.toggle)
+        if self.client.is_authenticated:
+            self.after(0, self.command_dock.toggle)
+
+    # ── Shared Focus & Tracking Actions ──────────────────────
+
+    def start_focus(self, duration_minutes: int = 25):
+        if not self.client.is_authenticated:
+            self._show_window()
+            return
+        mins = max(1, int(duration_minutes))
+        self.blocker.start_focus_timer(mins)
+        self._sync_dashboard_switches()
+
+        def _sync():
+            self.client.start_focus_session(mins, f"{mins} min")
+
+        threading.Thread(target=_sync, daemon=True).start()
+
+    def stop_focus(self):
+        self.blocker.stop_focus_timer()
+        self._sync_dashboard_switches()
+
+        def _sync():
+            self.client.stop_focus_session()
+
+        threading.Thread(target=_sync, daemon=True).start()
+
+    def _on_blocker_focus_change(self, active: bool):
+        self._safe_after(self._sync_dashboard_switches)
+
+    def _on_ws_focus_start(self, duration_minutes: int, preset_label: str, data: dict):
+        def _apply():
+            self.blocker.start_focus_timer(duration_minutes, from_remote=True)
+            domains = data.get("blocked_domains") or []
+            if domains:
+                self.blocker.apply_remote_blocked_sync(domains)
+            self._sync_dashboard_switches()
+
+        self._safe_after(_apply)
+
+    def _on_ws_focus_stop(self, data: dict):
+        def _apply():
+            self.blocker.stop_focus_timer()
+            domains = data.get("default_blocked") or []
+            self.blocker.apply_remote_blocked_sync(domains)
+            self._sync_dashboard_switches()
+
+        self._safe_after(_apply)
+
+    def _sync_dashboard_switches(self):
+        if isinstance(self._current_frame, DashboardScreen) and self._current_frame.winfo_exists():
+            self._current_frame.sync_control_states()
+
+    def _pause_from_external(self):
+        self.engine.pause()
+        self._safe_after(self._sync_dashboard_switches)
+
+    def _resume_from_external(self):
+        self.engine.resume()
+        self._safe_after(self._sync_dashboard_switches)
 
     def _handle_dock_command(self, action: str):
+        if not self.client.is_authenticated and action != "stats":
+            self._show_window()
+            return
+
         if action == "focus-25":
-            self.client.start_focus_session(25)
-            self.blocker.focus_mode = True
-            # Update GUI switch if we are on dashboard
-            if isinstance(self._current_frame, DashboardScreen):
-                self._current_frame.focus_var.set("on")
+            self.start_focus(25)
         elif action == "focus-50":
-            self.client.start_focus_session(50)
-            self.blocker.focus_mode = True
-            if isinstance(self._current_frame, DashboardScreen):
-                self._current_frame.focus_var.set("on")
+            self.start_focus(50)
+        elif action == "focus-stop":
+            self.stop_focus()
         elif action == "block":
             self.blocker.distraction_blocker_enabled = True
-            if isinstance(self._current_frame, DashboardScreen):
-                self._current_frame.dist_blocker_var.set("on")
+            self._sync_dashboard_switches()
         elif action == "unblock":
             self.blocker.distraction_blocker_enabled = False
-            if isinstance(self._current_frame, DashboardScreen):
-                self._current_frame.dist_blocker_var.set("off")
+            self._sync_dashboard_switches()
+        elif action == "pause":
+            self.engine.pause()
+            self.tray.update_status("paused")
+            self._sync_dashboard_switches()
+        elif action == "resume":
+            self.engine.resume()
+            self.tray.update_status("active")
+            self._sync_dashboard_switches()
         elif action == "stats":
             self._show_window()
+
+    def _schedule_today_refresh(self):
+        threading.Thread(target=self._fetch_today_metrics, daemon=True).start()
+
+    def _fetch_today_metrics(self):
+        today = self.client.get_today_summary()
+        streak = self.client.get_streak()
+        self.today_summary = today
+        self.streak_info = streak
+        self._safe_after(self._apply_today_metrics)
+
+    def _apply_today_metrics(self):
+        if isinstance(self._current_frame, DashboardScreen) and self._current_frame.winfo_exists():
+            self._current_frame.update_remote_metrics(self.today_summary, self.streak_info)
+
+    @staticmethod
+    def _open_web_app():
+        web_url = load_settings().get("web_url") or "http://localhost:5173"
+        webbrowser.open(web_url)
 
     # ── Window Management ────────────────────────────────────
 
     def _hide_to_tray(self):
         self.withdraw()
-        if not self.tray._thread or not self.tray._thread.is_alive():
-            self.tray.start()
+        self.tray.start()
 
     def _show_window(self):
         self.after(0, self.deiconify)
         self.after(0, self.lift)
         self.after(0, self.focus_force)
 
+    def logout_user(self):
+        self.engine.stop()
+        self.blocker.stop_sync()
+        self.ws_client.stop()
+        self.client.logout()
+        self.today_summary = None
+        self.streak_info = None
+        self._show_login()
+
     def _quit(self):
         self.engine.stop()
         self.blocker.stop_sync()
+        self.ws_client.stop()
         self.tray.stop()
         self.destroy()
         os._exit(0)
 
     # ── Screen Navigation ────────────────────────────────────
 
-    def _switch(self, frame_cls):
+    def _switch(self, frame_cls, **kwargs):
         if self._current_frame:
             self._current_frame.destroy()
-        self._current_frame = frame_cls(self)
+        self._current_frame = frame_cls(self, **kwargs)
         self._current_frame.pack(fill="both", expand=True)
 
+    def _show_loading(self):
+        self._switch(LoadingScreen)
+
     def _show_login(self):
-        self._switch(LoginScreen)
+        self._switch(LoginScreen, offline_session=False)
 
     def _check_admin_and_proceed(self):
-        """Check for administrator privileges. If not admin, trigger UAC prompt."""
+        """Elevate to administrator if needed (optional fallback to standard mode if denied)."""
         try:
             is_admin = ctypes.windll.shell32.IsUserAnAdmin()
-        except:
+        except Exception:
             is_admin = False
 
-        if is_admin:
+        if is_admin or "--no-elevate" in sys.argv:
             self._show_dashboard()
         else:
-            # Trigger UAC Prompt
-            if getattr(sys, 'frozen', False):
-                # Running as PyInstaller executable
+            if getattr(sys, "frozen", False):
                 executable = sys.executable
                 args = " ".join(sys.argv[1:])
             else:
-                # Running from Python script
                 executable = sys.executable
                 args = f'"{os.path.abspath(sys.argv[0])}" ' + " ".join(sys.argv[1:])
 
             ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", executable, args, None, 1)
-            
-            # If ShellExecuteW succeeds, it returns a value > 32. 
-            # We then exit the current un-elevated process.
             if ret > 32:
                 sys.exit(0)
             else:
-                # User denied UAC or it failed. Fallback to dashboard without admin rights.
                 self._show_dashboard()
 
     def _show_dashboard(self):
@@ -192,116 +349,151 @@ class LifeOSApp(ctk.CTk):
         if not self.engine.is_running:
             self.engine.start()
         self.blocker.start_sync()
+        self.ws_client.start()
         self.tray.start()
+        self._schedule_today_refresh()
 
 
 # ══════════════════════════════════════════════════════════════
-#  LOGIN SCREEN — Matches POLARIS LoginPage.jsx exactly
+#  LOADING SCREEN
+# ══════════════════════════════════════════════════════════════
+
+class LoadingScreen(ctk.CTkFrame):
+    def __init__(self, master: LifeOSApp):
+        super().__init__(master, fg_color=BG)
+        center = ctk.CTkFrame(self, fg_color="transparent")
+        center.place(relx=0.5, rely=0.45, anchor="center")
+        ctk.CTkLabel(
+            center, text="POLARIS", font=(FONT_FAMILY, 36, "normal"), text_color=TEXT_PRIMARY
+        ).pack(pady=(0, 8))
+        ctk.CTkLabel(
+            center, text="CHECKING SESSION...", font=(FONT_FAMILY, 9, "bold"), text_color=TEXT_DIM
+        ).pack()
+
+
+# ══════════════════════════════════════════════════════════════
+#  LOGIN SCREEN
 # ══════════════════════════════════════════════════════════════
 
 class LoginScreen(ctk.CTkFrame):
-    def __init__(self, master: LifeOSApp):
+    def __init__(self, master: LifeOSApp, offline_session: bool = False):
         super().__init__(master, fg_color=BG)
         self.app = master
 
-        # Spacer
-        ctk.CTkLabel(self, text="", height=80, fg_color=BG).pack()
+        ctk.CTkLabel(self, text="", height=56, fg_color=BG).pack()
 
-        # POLARIS Logo
         ctk.CTkLabel(
             self, text="POLARIS",
-            font=(FONT_FAMILY, 36, "normal"),
-            text_color=TEXT_PRIMARY,
+            font=(FONT_FAMILY, 36, "normal"), text_color=TEXT_PRIMARY,
         ).pack(pady=(0, 4))
 
-        # Subtitle: "Access Portal"
         ctk.CTkLabel(
             self, text="ACCESS PORTAL",
-            font=(FONT_FAMILY, 18, "normal"),
-            text_color=TEXT_PRIMARY,
+            font=(FONT_FAMILY, 18, "normal"), text_color=TEXT_PRIMARY,
         ).pack(pady=(0, 4))
 
-        # Sub-subtitle
         ctk.CTkLabel(
             self, text="INITIALIZE AUTHENTICATED SESSION",
-            font=(FONT_FAMILY, 8, "bold"),
-            text_color=TEXT_DIM,
-        ).pack(pady=(0, 40))
+            font=(FONT_FAMILY, 8, "bold"), text_color=TEXT_DIM,
+        ).pack(pady=(0, 28))
 
-        # Error label (hidden initially)
         self.error_frame = ctk.CTkFrame(self, fg_color=BG, height=0)
         self.error_frame.pack(fill="x", padx=50)
         self.error_label = ctk.CTkLabel(
             self.error_frame, text="",
             font=(FONT_FAMILY, 9, "bold"),
-            text_color=BG,
-            fg_color=ACCENT,
-            corner_radius=16,
-            height=40,
+            text_color=BG, fg_color=ACCENT, corner_radius=16, height=38, wraplength=380,
         )
 
         # Email field
         ctk.CTkLabel(
             self, text="IDENTIFIER",
-            font=(FONT_FAMILY, 8, "bold"),
-            text_color=TEXT_DIM,
-            anchor="w",
+            font=(FONT_FAMILY, 8, "bold"), text_color=TEXT_DIM, anchor="w",
         ).pack(fill="x", padx=55, pady=(0, 4))
 
         self.email_entry = ctk.CTkEntry(
             self, placeholder_text="entity@neural-link.com",
-            width=360, height=50,
-            fg_color=INPUT_BG,
-            border_color=INPUT_BORDER,
-            border_width=1,
-            corner_radius=20,
-            font=(FONT_FAMILY, 12),
-            text_color=TEXT_PRIMARY,
-            placeholder_text_color=TEXT_DIM,
+            width=360, height=48, fg_color=INPUT_BG, border_color=INPUT_BORDER,
+            border_width=1, corner_radius=18, font=(FONT_FAMILY, 12),
+            text_color=TEXT_PRIMARY, placeholder_text_color=TEXT_DIM,
         )
-        self.email_entry.pack(padx=50, pady=(0, 16))
+        self.email_entry.pack(padx=50, pady=(0, 14))
 
         # Password field
         ctk.CTkLabel(
             self, text="SECURITY KEY",
-            font=(FONT_FAMILY, 8, "bold"),
-            text_color=TEXT_DIM,
-            anchor="w",
+            font=(FONT_FAMILY, 8, "bold"), text_color=TEXT_DIM, anchor="w",
         ).pack(fill="x", padx=55, pady=(0, 4))
 
         self.pass_entry = ctk.CTkEntry(
             self, placeholder_text="\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022",
-            width=360, height=50, show="*",
-            fg_color=INPUT_BG,
-            border_color=INPUT_BORDER,
-            border_width=1,
-            corner_radius=20,
-            font=(FONT_FAMILY, 12),
-            text_color=TEXT_PRIMARY,
-            placeholder_text_color=TEXT_DIM,
+            width=360, height=48, show="*", fg_color=INPUT_BG, border_color=INPUT_BORDER,
+            border_width=1, corner_radius=18, font=(FONT_FAMILY, 12),
+            text_color=TEXT_PRIMARY, placeholder_text_color=TEXT_DIM,
         )
-        self.pass_entry.pack(padx=50, pady=(0, 30))
+        self.pass_entry.pack(padx=50, pady=(0, 24))
+        self.pass_entry.bind("<Return>", lambda e: self._do_login())
 
-        # Submit Button — white pill, black text (exactly like frontend)
         self.login_btn = ctk.CTkButton(
             self, text="AUTHORIZE SESSION    \u2192",
-            width=360, height=55,
-            fg_color=ACCENT,
-            text_color=BG,
-            hover_color="#e4e4e7",
-            corner_radius=28,
-            font=(FONT_FAMILY, 11, "bold"),
+            width=360, height=52, fg_color=ACCENT, text_color=BG,
+            hover_color="#e4e4e7", corner_radius=26, font=(FONT_FAMILY, 11, "bold"),
             command=self._do_login,
         )
         self.login_btn.pack(padx=50)
 
-        # Divider + Version
-        ctk.CTkFrame(self, fg_color=INPUT_BORDER, height=1).pack(fill="x", padx=50, pady=(50, 0))
+        # If a saved token exists while server was offline, allow retrying or continuing offline
+        if offline_session:
+            offline_row = ctk.CTkFrame(self, fg_color="transparent")
+            offline_row.pack(fill="x", padx=64, pady=(14, 0))
+            ctk.CTkButton(
+                offline_row, text="RETRY SAVED SESSION", height=36,
+                fg_color="#18181b", hover_color="#27272a", text_color=TEXT_PRIMARY,
+                corner_radius=12, font=(FONT_FAMILY, 10, "bold"),
+                command=self._retry_saved,
+            ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+            ctk.CTkButton(
+                offline_row, text="CONTINUE OFFLINE", height=36,
+                fg_color="#18181b", hover_color="#27272a", text_color=GREEN,
+                corner_radius=12, font=(FONT_FAMILY, 10, "bold"),
+                command=self.app._check_admin_and_proceed,
+            ).pack(side="right", fill="x", expand=True, padx=(6, 0))
+            self._show_error(f"SERVER UNREACHABLE ({self.app.client.api_base_url}) — SESSION PRESERVED")
+
+        # Server Endpoint Pill
+        srv_card = ctk.CTkFrame(
+            self, fg_color=CARD, corner_radius=14, border_width=1, border_color=CARD_BORDER
+        )
+        srv_card.pack(fill="x", padx=64, pady=(26, 0))
+
+        self.lbl_server = ctk.CTkLabel(
+            srv_card, text=f"Server: {self.app.client.api_base_url}",
+            font=(FONT_FAMILY, 10), text_color=TEXT_MUTED, anchor="w",
+        )
+        self.lbl_server.pack(side="left", padx=12, pady=10, fill="x", expand=True)
+
+        ctk.CTkButton(
+            srv_card, text="CHANGE", height=26, width=72,
+            fg_color="#18181b", hover_color="#27272a", text_color=TEXT_PRIMARY,
+            corner_radius=8, font=(FONT_FAMILY, 9, "bold"),
+            command=self._open_server_dialog,
+        ).pack(side="right", padx=10, pady=8)
+
+        ctk.CTkFrame(self, fg_color=INPUT_BORDER, height=1).pack(fill="x", padx=50, pady=(26, 0))
         ctk.CTkLabel(
-            self, text="POLARIS DESKTOP AGENT v1.0.0",
-            font=(FONT_FAMILY, 8, "bold"),
-            text_color=TEXT_DIM,
+            self, text=f"POLARIS DESKTOP AGENT v{APP_VERSION}",
+            font=(FONT_FAMILY, 8, "bold"), text_color=TEXT_DIM,
         ).pack(pady=(12, 0))
+
+    def _open_server_dialog(self):
+        ServerConfigDialog(
+            self.app,
+            self.app.client,
+            on_saved=lambda url: self.lbl_server.configure(text=f"Server: {url}"),
+        )
+
+    def _retry_saved(self):
+        threading.Thread(target=self.app._bootstrap_session, daemon=True).start()
 
     def _do_login(self):
         email = self.email_entry.get().strip()
@@ -320,6 +512,8 @@ class LoginScreen(ctk.CTkFrame):
         threading.Thread(target=_task, daemon=True).start()
 
     def _on_result(self, ok, msg):
+        if not self.winfo_exists():
+            return
         self.login_btn.configure(state="normal", text="AUTHORIZE SESSION    \u2192")
         if ok:
             self.app._check_admin_and_proceed()
@@ -328,263 +522,448 @@ class LoginScreen(ctk.CTkFrame):
 
     def _show_error(self, text):
         self.error_label.configure(text=f"  {text}  ")
-        self.error_label.pack(fill="x", padx=0, pady=(0, 16))
+        self.error_label.pack(fill="x", padx=0, pady=(0, 14))
+
 
 # ══════════════════════════════════════════════════════════════
-#  DASHBOARD SCREEN — Live tracking status
+#  DASHBOARD SCREEN — Live tracking, Focus Shield & Today stats
 # ══════════════════════════════════════════════════════════════
 
 class DashboardScreen(ctk.CTkFrame):
     def __init__(self, master: LifeOSApp):
         super().__init__(master, fg_color=BG)
         self.app = master
+        self.selected_duration = master.blocker.focus_duration_minutes or 25
 
         # ── Header bar ───
-        header = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=0, height=70)
+        header = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=0, height=68)
         header.pack(fill="x")
         header.pack_propagate(False)
 
         username = self.app.client.user_info.get("username", "Entity")
         ctk.CTkLabel(
-            header, text=f"POLA",
-            font=(FONT_FAMILY, 18, "normal"),
-            text_color=TEXT_PRIMARY,
+            header, text="POLA", font=(FONT_FAMILY, 18, "normal"), text_color=TEXT_PRIMARY,
         ).pack(side="left", padx=(20, 0), pady=20)
         ctk.CTkLabel(
-            header, text=f"RIS",
-            font=(FONT_FAMILY, 18, "bold"),
-            text_color=TEXT_PRIMARY,
+            header, text="RIS", font=(FONT_FAMILY, 18, "bold"), text_color=TEXT_PRIMARY,
         ).pack(side="left", pady=20)
 
-        # Tracking toggle
-        self.track_var = ctk.StringVar(value="on")
+        ctk.CTkButton(
+            header, text="SIGN OUT", height=28, width=76,
+            fg_color="#18181b", hover_color=RED, text_color=TEXT_MUTED,
+            corner_radius=10, font=(FONT_FAMILY, 9, "bold"),
+            command=self.app.logout_user,
+        ).pack(side="right", padx=(6, 16), pady=20)
+
+        self.track_var = ctk.StringVar(value="off" if self.app.engine.is_paused else "on")
         self.toggle = ctk.CTkSwitch(
-            header, text="", variable=self.track_var,
-            onvalue="on", offvalue="off",
-            command=self._toggle_tracking,
-            progress_color=GREEN,
-            width=48,
+            header, text="", variable=self.track_var, onvalue="on", offvalue="off",
+            command=self._toggle_tracking, progress_color=GREEN, width=46,
         )
-        self.toggle.pack(side="right", padx=20, pady=20)
+        self.toggle.pack(side="right", padx=(8, 6), pady=20)
 
         self.status_pill = ctk.CTkLabel(
-            header, text="ACTIVE",
-            font=(FONT_FAMILY, 8, "bold"),
-            text_color=GREEN,
+            header, text="ACTIVE", font=(FONT_FAMILY, 8, "bold"), text_color=GREEN,
         )
         self.status_pill.pack(side="right", pady=20)
 
         # ── Scrollable content ───
         content = ctk.CTkScrollableFrame(self, fg_color=BG, corner_radius=0)
-        content.pack(fill="both", expand=True, padx=0, pady=0)
+        content.pack(fill="both", expand=True)
 
-        # Breadcrumb
         ctk.CTkLabel(
             content, text="NEURAL / DESKTOP / LIVE",
-            font=(FONT_FAMILY, 8, "bold"),
-            text_color=TEXT_DIM, anchor="w",
-        ).pack(fill="x", padx=24, pady=(20, 4))
+            font=(FONT_FAMILY, 8, "bold"), text_color=TEXT_DIM, anchor="w",
+        ).pack(fill="x", padx=24, pady=(18, 2))
 
         ctk.CTkLabel(
             content, text=f"Welcome back, {username}",
-            font=(FONT_FAMILY, 22, "normal"),
-            text_color=TEXT_PRIMARY, anchor="w",
-        ).pack(fill="x", padx=24, pady=(0, 20))
+            font=(FONT_FAMILY, 22, "normal"), text_color=TEXT_PRIMARY, anchor="w",
+        ).pack(fill="x", padx=24, pady=(0, 16))
 
         # ── Current Activity Card ───
-        activity_card = ctk.CTkFrame(content, fg_color=CARD, corner_radius=24, border_width=1, border_color=CARD_BORDER)
+        activity_card = ctk.CTkFrame(
+            content, fg_color=CARD, corner_radius=24, border_width=1, border_color=CARD_BORDER
+        )
         activity_card.pack(fill="x", padx=20, pady=(0, 12))
 
+        top_act = ctk.CTkFrame(activity_card, fg_color="transparent")
+        top_act.pack(fill="x", padx=24, pady=(18, 0))
         ctk.CTkLabel(
-            activity_card, text="CURRENTLY TRACKING",
-            font=(FONT_FAMILY, 8, "bold"),
-            text_color=TEXT_DIM, anchor="w",
-        ).pack(fill="x", padx=24, pady=(20, 0))
+            top_act, text="CURRENTLY TRACKING",
+            font=(FONT_FAMILY, 8, "bold"), text_color=TEXT_DIM, anchor="w",
+        ).pack(side="left")
+
+        self.lbl_queue = ctk.CTkLabel(
+            top_act, text="", font=(FONT_FAMILY, 8, "bold"), text_color=AMBER, anchor="e"
+        )
+        self.lbl_queue.pack(side="right")
 
         self.lbl_app = ctk.CTkLabel(
             activity_card, text="Initializing...",
-            font=(FONT_FAMILY, 28, "normal"),
-            text_color=TEXT_PRIMARY, anchor="w",
+            font=(FONT_FAMILY, 26, "normal"), text_color=TEXT_PRIMARY, anchor="w",
         )
         self.lbl_app.pack(fill="x", padx=24, pady=(4, 0))
 
         self.lbl_title = ctk.CTkLabel(
             activity_card, text="Waiting for window detection...",
-            font=(FONT_FAMILY, 11),
-            text_color=TEXT_MUTED, anchor="w",
-            wraplength=380,
+            font=(FONT_FAMILY, 11), text_color=TEXT_MUTED, anchor="w", wraplength=440,
         )
         self.lbl_title.pack(fill="x", padx=24, pady=(2, 0))
 
-        # Session timer — large
         self.lbl_timer = ctk.CTkLabel(
             activity_card, text="00:00",
-            font=(FONT_FAMILY, 48, "normal"),
-            text_color=TEXT_PRIMARY, anchor="w",
+            font=(FONT_FAMILY, 44, "normal"), text_color=TEXT_PRIMARY, anchor="w",
         )
-        self.lbl_timer.pack(fill="x", padx=24, pady=(8, 4))
+        self.lbl_timer.pack(fill="x", padx=24, pady=(6, 4))
 
-        # Category badge
-        self.lbl_cat = ctk.CTkLabel(
-            activity_card, text="  NEUTRAL  ",
-            font=(FONT_FAMILY, 8, "bold"),
-            text_color=BG,
-            fg_color=NEUTRAL_CLR,
-            corner_radius=12,
-            height=24,
-            anchor="w",
+        cat_row = ctk.CTkFrame(activity_card, fg_color="transparent")
+        cat_row.pack(fill="x", padx=24, pady=(0, 18))
+
+        self.btn_cat = ctk.CTkButton(
+            cat_row, text="NEUTRAL", height=26, width=106,
+            font=(FONT_FAMILY, 9, "bold"), text_color=TEXT_PRIMARY,
+            fg_color=NEUTRAL_CLR, hover_color="#52525b", corner_radius=12,
+            command=self._cycle_current_category,
         )
-        self.lbl_cat.pack(anchor="w", padx=24, pady=(0, 20))
+        self.btn_cat.pack(side="left")
 
-        # ── Focus Mode & Distraction Blocker Card ───
-        focus_card = ctk.CTkFrame(content, fg_color=CARD, corner_radius=24, border_width=1, border_color=CARD_BORDER)
+        ctk.CTkLabel(
+            cat_row, text="Click badge to reclassify app",
+            font=(FONT_FAMILY, 9), text_color=TEXT_DIM,
+        ).pack(side="left", padx=10)
+
+        # ── Focus Shield Card ───
+        focus_card = ctk.CTkFrame(
+            content, fg_color=CARD, corner_radius=24, border_width=1, border_color=CARD_BORDER
+        )
         focus_card.pack(fill="x", padx=20, pady=(0, 12))
 
-        # Focus Mode Switch
         focus_inner = ctk.CTkFrame(focus_card, fg_color="transparent")
-        focus_inner.pack(fill="x", padx=24, pady=(16, 8))
+        focus_inner.pack(fill="x", padx=24, pady=(16, 6))
 
         ctk.CTkLabel(
-            focus_inner, text="FOCUS MODE",
-            font=(FONT_FAMILY, 9, "bold"),
-            text_color=TEXT_PRIMARY, anchor="w",
+            focus_inner, text="FOCUS SHIELD",
+            font=(FONT_FAMILY, 9, "bold"), text_color=TEXT_PRIMARY, anchor="w",
         ).pack(side="left")
 
-        self.focus_var = ctk.StringVar(value="off")
+        self.lbl_focus_countdown = ctk.CTkLabel(
+            focus_inner, text="", font=(FONT_FAMILY, 11, "bold"), text_color=GREEN
+        )
+        self.lbl_focus_countdown.pack(side="left", padx=12)
+
+        self.focus_var = ctk.StringVar(value="on" if self.app.blocker.focus_mode else "off")
         ctk.CTkSwitch(
-            focus_inner, text="", variable=self.focus_var,
-            onvalue="on", offvalue="off",
-            command=self._toggle_focus,
-            progress_color=GREEN, width=48,
+            focus_inner, text="", variable=self.focus_var, onvalue="on", offvalue="off",
+            command=self._toggle_focus, progress_color=GREEN, width=48,
         ).pack(side="right")
 
-        # Distraction Blocker Switch
+        # Duration presets
+        dur_row = ctk.CTkFrame(focus_card, fg_color="transparent")
+        dur_row.pack(fill="x", padx=24, pady=(4, 8))
+        ctk.CTkLabel(
+            dur_row, text="DURATION", font=(FONT_FAMILY, 8, "bold"), text_color=TEXT_DIM
+        ).pack(side="left", padx=(0, 10))
+        self.dur_buttons: dict[int, ctk.CTkButton] = {}
+        for mins in (25, 50, 90):
+            b = ctk.CTkButton(
+                dur_row, text=f"{mins}m", height=26, width=48, corner_radius=10,
+                font=(FONT_FAMILY, 10, "bold"),
+                command=lambda m=mins: self._select_duration(m),
+            )
+            b.pack(side="left", padx=3)
+            self.dur_buttons[mins] = b
+
+        # Mode & Enforcement toggles
+        opt_row = ctk.CTkFrame(focus_card, fg_color="transparent")
+        opt_row.pack(fill="x", padx=24, pady=(2, 8))
+
+        self.btn_shield_mode = ctk.CTkButton(
+            opt_row, text="", height=28, corner_radius=10, font=(FONT_FAMILY, 9, "bold"),
+            fg_color="#18181b", hover_color="#27272a", text_color=TEXT_PRIMARY,
+            command=self._toggle_shield_mode,
+        )
+        self.btn_shield_mode.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        self.btn_enforce_mode = ctk.CTkButton(
+            opt_row, text="", height=28, corner_radius=10, font=(FONT_FAMILY, 9, "bold"),
+            fg_color="#18181b", hover_color="#27272a", text_color=TEXT_PRIMARY,
+            command=self._toggle_enforcement_mode,
+        )
+        self.btn_enforce_mode.pack(side="right", fill="x", expand=True, padx=(6, 0))
+
+        # Always-on Distraction Blocker Switch
         dist_inner = ctk.CTkFrame(focus_card, fg_color="transparent")
-        dist_inner.pack(fill="x", padx=24, pady=(4, 12))
-
+        dist_inner.pack(fill="x", padx=24, pady=(6, 8))
         ctk.CTkLabel(
-            dist_inner, text="DISTRACTION BLOCKER",
-            font=(FONT_FAMILY, 9, "bold"),
-            text_color=TEXT_PRIMARY, anchor="w",
+            dist_inner, text="ALWAYS-ON DISTRACTION BLOCKER",
+            font=(FONT_FAMILY, 9, "bold"), text_color=TEXT_MUTED, anchor="w",
         ).pack(side="left")
-
-        self.dist_blocker_var = ctk.StringVar(value="on")
+        self.dist_blocker_var = ctk.StringVar(
+            value="on" if self.app.blocker.distraction_blocker_enabled else "off"
+        )
         ctk.CTkSwitch(
-            dist_inner, text="", variable=self.dist_blocker_var,
-            onvalue="on", offvalue="off",
-            command=self._toggle_distraction_blocker,
-            progress_color=GREEN, width=48,
+            dist_inner, text="", variable=self.dist_blocker_var, onvalue="on", offvalue="off",
+            command=self._toggle_distraction_blocker, progress_color=GREEN, width=48,
         ).pack(side="right")
 
-        ctk.CTkLabel(
-            focus_card, text="Terminates all games, social media, and distracting apps automatically.",
-            font=(FONT_FAMILY, 10),
-            text_color=TEXT_MUTED, anchor="w",
-            wraplength=380,
-        ).pack(fill="x", padx=24, pady=(0, 8))
-
-        # Block app manual entry
+        # Quick add bar + Manage Rules button
         add_frame = ctk.CTkFrame(focus_card, fg_color="transparent")
-        add_frame.pack(fill="x", padx=24, pady=(0, 12))
-
+        add_frame.pack(fill="x", padx=24, pady=(2, 8))
         self.add_app_entry = ctk.CTkEntry(
-            add_frame, placeholder_text="e.g. steam.exe or discord.exe",
-            height=36, fg_color=INPUT_BG, border_color=INPUT_BORDER,
-            border_width=1, corner_radius=12, font=(FONT_FAMILY, 10),
-            text_color=TEXT_PRIMARY, placeholder_text_color=TEXT_DIM,
+            add_frame, placeholder_text="Quick block .exe (e.g. steam.exe)",
+            height=34, fg_color=INPUT_BG, border_color=INPUT_BORDER,
+            border_width=1, corner_radius=10, font=(FONT_FAMILY, 10), text_color=TEXT_PRIMARY,
         )
         self.add_app_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.add_app_entry.bind("<Return>", lambda e: self._add_custom_block())
 
         ctk.CTkButton(
-            add_frame, text="BLOCK APP", height=36, width=90,
+            add_frame, text="BLOCK", height=34, width=72,
             fg_color=ACCENT, text_color=BG, hover_color="#e4e4e7",
-            corner_radius=12, font=(FONT_FAMILY, 9, "bold"),
+            corner_radius=10, font=(FONT_FAMILY, 9, "bold"),
             command=self._add_custom_block,
         ).pack(side="right")
 
+        rules_bar = ctk.CTkFrame(focus_card, fg_color="transparent")
+        rules_bar.pack(fill="x", padx=24, pady=(2, 16))
         self.lbl_blocked = ctk.CTkLabel(
-            focus_card, text="APPS BLOCKED: 0",
-            font=(FONT_FAMILY, 8, "bold"),
-            text_color=RED, anchor="w",
+            rules_bar, text="RULES: 0  |  BLOCKED: 0",
+            font=(FONT_FAMILY, 8, "bold"), text_color=TEXT_MUTED, anchor="w",
         )
-        self.lbl_blocked.pack(fill="x", padx=24, pady=(0, 16))
+        self.lbl_blocked.pack(side="left")
 
-        # ── Stats Grid ───
+        ctk.CTkButton(
+            rules_bar, text="MANAGE APPS & PICK RUNNING", height=28,
+            fg_color="#18181b", hover_color="#27272a", text_color=TEXT_PRIMARY,
+            corner_radius=10, font=(FONT_FAMILY, 9, "bold"),
+            command=self._open_rules_dialog,
+        ).pack(side="right")
+
+        # ── Cross-Device Today Summary ───
         ctk.CTkLabel(
-            content, text="SESSION METRICS",
-            font=(FONT_FAMILY, 8, "bold"),
-            text_color=TEXT_DIM, anchor="w",
-        ).pack(fill="x", padx=24, pady=(12, 8))
+            content, text="TODAY ACROSS ALL DEVICES",
+            font=(FONT_FAMILY, 8, "bold"), text_color=TEXT_DIM, anchor="w",
+        ).pack(fill="x", padx=24, pady=(8, 6))
+
+        today_grid = ctk.CTkFrame(content, fg_color="transparent")
+        today_grid.pack(fill="x", padx=20)
+        for col in range(3):
+            today_grid.columnconfigure(col, weight=1)
+
+        self.today_score_lbl = self._make_stat_card(today_grid, "SCORE", "--%", TEXT_PRIMARY, 0)
+        self.today_prod_lbl = self._make_stat_card(today_grid, "TOTAL PROD", "--m", GREEN, 1)
+        self.today_streak_lbl = self._make_stat_card(today_grid, "STREAK", "--d", AMBER, 2)
+
+        # ── Desktop Session Metrics ───
+        ctk.CTkLabel(
+            content, text="THIS DESKTOP SESSION",
+            font=(FONT_FAMILY, 8, "bold"), text_color=TEXT_DIM, anchor="w",
+        ).pack(fill="x", padx=24, pady=(12, 6))
 
         stats_grid = ctk.CTkFrame(content, fg_color="transparent")
         stats_grid.pack(fill="x", padx=20)
-        stats_grid.columnconfigure(0, weight=1)
-        stats_grid.columnconfigure(1, weight=1)
-        stats_grid.columnconfigure(2, weight=1)
+        for col in range(3):
+            stats_grid.columnconfigure(col, weight=1)
 
         self.stat_prod = self._make_stat_card(stats_grid, "PRODUCTIVE", "0m", GREEN, 0)
         self.stat_dist = self._make_stat_card(stats_grid, "DISTRACTING", "0m", RED, 1)
         self.stat_neut = self._make_stat_card(stats_grid, "NEUTRAL", "0m", NEUTRAL_CLR, 2)
 
-        # ── Version footer ───
-        ctk.CTkLabel(
-            content, text="POLARIS DESKTOP AGENT v1.0.0",
-            font=(FONT_FAMILY, 7, "bold"),
-            text_color=TEXT_DIM,
-        ).pack(pady=(20, 10))
+        # ── Preferences & Endpoint Card ───
+        prefs_card = ctk.CTkFrame(
+            content, fg_color=CARD, corner_radius=20, border_width=1, border_color=CARD_BORDER
+        )
+        prefs_card.pack(fill="x", padx=20, pady=(14, 10))
 
-        # Start live update
+        red_row = ctk.CTkFrame(prefs_card, fg_color="transparent")
+        red_row.pack(fill="x", padx=20, pady=(14, 6))
+        ctk.CTkLabel(
+            red_row, text="Redact Window Titles (Privacy)",
+            font=(FONT_FAMILY, 11), text_color=TEXT_MUTED, anchor="w",
+        ).pack(side="left")
+        self.redact_var = ctk.StringVar(value="on" if self.app.engine.redact_titles else "off")
+        ctk.CTkSwitch(
+            red_row, text="", variable=self.redact_var, onvalue="on", offvalue="off",
+            command=self._toggle_redact, progress_color=GREEN, width=44,
+        ).pack(side="right")
+
+        win_row = ctk.CTkFrame(prefs_card, fg_color="transparent")
+        win_row.pack(fill="x", padx=20, pady=(4, 8))
+        ctk.CTkLabel(
+            win_row, text="Launch on Windows Startup",
+            font=(FONT_FAMILY, 11), text_color=TEXT_MUTED, anchor="w",
+        ).pack(side="left")
+        self.startup_var = ctk.StringVar(value="on" if _is_startup_enabled() else "off")
+        ctk.CTkSwitch(
+            win_row, text="", variable=self.startup_var, onvalue="on", offvalue="off",
+            command=self._toggle_startup, progress_color=GREEN, width=44,
+        ).pack(side="right")
+
+        srv_row = ctk.CTkFrame(prefs_card, fg_color="transparent")
+        srv_row.pack(fill="x", padx=20, pady=(4, 14))
+        self.lbl_endpoint = ctk.CTkLabel(
+            srv_row, text=self.app.client.api_base_url,
+            font=(FONT_FAMILY, 10), text_color=TEXT_DIM, anchor="w",
+        )
+        self.lbl_endpoint.pack(side="left", fill="x", expand=True)
+        ctk.CTkButton(
+            srv_row, text="SERVER", height=26, width=68,
+            fg_color="#18181b", hover_color="#27272a", text_color=TEXT_PRIMARY,
+            corner_radius=8, font=(FONT_FAMILY, 9, "bold"),
+            command=self._open_server_dialog,
+        ).pack(side="right")
+
+        ctk.CTkLabel(
+            content, text=f"POLARIS DESKTOP AGENT v{APP_VERSION} · ALT+SPACE COMMAND DOCK",
+            font=(FONT_FAMILY, 7, "bold"), text_color=TEXT_DIM,
+        ).pack(pady=(6, 14))
+
+        self.sync_control_states()
+        self.update_remote_metrics(self.app.today_summary, self.app.streak_info)
         self._tick()
 
     def _make_stat_card(self, parent, title, value, color, col):
-        card = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=20, border_width=1, border_color=CARD_BORDER)
-        card.grid(row=0, column=col, padx=4, pady=4, sticky="nsew")
-
-        ctk.CTkLabel(
-            card, text=title,
-            font=(FONT_FAMILY, 7, "bold"),
-            text_color=TEXT_DIM,
-        ).pack(pady=(14, 2))
-
-        lbl = ctk.CTkLabel(
-            card, text=value,
-            font=(FONT_FAMILY, 20, "normal"),
-            text_color=color,
+        card = ctk.CTkFrame(
+            parent, fg_color=CARD, corner_radius=20, border_width=1, border_color=CARD_BORDER
         )
-        lbl.pack(pady=(0, 14))
+        card.grid(row=0, column=col, padx=4, pady=4, sticky="nsew")
+        ctk.CTkLabel(
+            card, text=title, font=(FONT_FAMILY, 7, "bold"), text_color=TEXT_DIM,
+        ).pack(pady=(12, 2))
+        lbl = ctk.CTkLabel(
+            card, text=value, font=(FONT_FAMILY, 19, "normal"), text_color=color,
+        )
+        lbl.pack(pady=(0, 12))
         return lbl
+
+    def sync_control_states(self):
+        self.track_var.set("off" if self.app.engine.is_paused else "on")
+        if self.app.engine.is_paused:
+            self.status_pill.configure(text="PAUSED", text_color=AMBER)
+        else:
+            self.status_pill.configure(text="ACTIVE", text_color=GREEN)
+
+        self.focus_var.set("on" if self.app.blocker.focus_mode else "off")
+        self.dist_blocker_var.set("on" if self.app.blocker.distraction_blocker_enabled else "off")
+
+        for mins, btn in self.dur_buttons.items():
+            active = mins == self.selected_duration
+            btn.configure(
+                fg_color=ACCENT if active else "#18181b",
+                text_color=BG if active else TEXT_MUTED,
+            )
+
+        mode_label = (
+            "MODE: ALLOWLIST (STRICT)"
+            if self.app.blocker.focus_shield_mode == "allowlist"
+            else "MODE: BLOCKLIST"
+        )
+        self.btn_shield_mode.configure(text=mode_label)
+
+        action_label = (
+            "ON BLOCK: MINIMIZE (SAFE)"
+            if self.app.blocker.enforcement_mode == "minimize"
+            else "ON BLOCK: CLOSE APP"
+        )
+        self.btn_enforce_mode.configure(text=action_label)
+
+    def update_remote_metrics(self, today: dict | None, streak: dict | None):
+        if today:
+            score = today.get("productivity_score")
+            prod_min = today.get("productive_minutes")
+            if score is not None:
+                self.today_score_lbl.configure(text=f"{round(float(score))}%")
+            if prod_min is not None:
+                self.today_prod_lbl.configure(text=f"{round(float(prod_min))}m")
+        if streak:
+            cur = streak.get("current_streak")
+            if cur is not None:
+                self.today_streak_lbl.configure(text=f"{int(cur)}d")
+
+    def _select_duration(self, mins: int):
+        self.selected_duration = mins
+        if self.app.blocker.focus_mode:
+            self.app.start_focus(mins)
+        self.sync_control_states()
+
+    def _toggle_shield_mode(self):
+        next_mode = "allowlist" if self.app.blocker.focus_shield_mode == "blocklist" else "blocklist"
+        self.app.blocker.focus_shield_mode = next_mode
+        self.sync_control_states()
+
+    def _toggle_enforcement_mode(self):
+        next_action = "kill" if self.app.blocker.enforcement_mode == "minimize" else "minimize"
+        self.app.blocker.enforcement_mode = next_action
+        self.sync_control_states()
 
     def _toggle_tracking(self):
         if self.track_var.get() == "on":
             self.app.engine.resume()
-            self.status_pill.configure(text="ACTIVE", text_color=GREEN)
             self.app.tray.update_status("active")
         else:
             self.app.engine.pause()
-            self.status_pill.configure(text="PAUSED", text_color="#facc15")
             self.app.tray.update_status("paused")
+        self.sync_control_states()
 
     def _toggle_focus(self):
-        self.app.blocker.focus_mode = (self.focus_var.get() == "on")
+        if self.focus_var.get() == "on":
+            self.app.start_focus(self.selected_duration)
+        else:
+            self.app.stop_focus()
 
     def _toggle_distraction_blocker(self):
         self.app.blocker.distraction_blocker_enabled = (self.dist_blocker_var.get() == "on")
+
+    def _toggle_redact(self):
+        self.app.engine.redact_titles = (self.redact_var.get() == "on")
+
+    def _toggle_startup(self):
+        ok = _set_startup_enabled(self.startup_var.get() == "on")
+        if not ok:
+            self.startup_var.set("on" if _is_startup_enabled() else "off")
 
     def _add_custom_block(self):
         app_exe = self.add_app_entry.get().strip()
         if app_exe:
             self.app.blocker.add_blocked_app(app_exe)
-            self.add_app_entry.delete(0, 'end')
+            self.add_app_entry.delete(0, "end")
+
+    def _open_rules_dialog(self):
+        AppRulesDialog(self.app, self.app.blocker, on_updated=self.sync_control_states)
+
+    def _open_server_dialog(self):
+        def _on_saved(url: str):
+            self.lbl_endpoint.configure(text=url)
+            self.app.ws_client.reconnect()
+            self.app._schedule_today_refresh()
+
+        ServerConfigDialog(self.app, self.app.client, on_saved=_on_saved)
+
+    def _cycle_current_category(self):
+        s = self.app.engine.get_status()
+        cur_cat = s.get("category") or "neutral"
+        if cur_cat not in CATEGORY_ORDER:
+            cur_cat = "neutral"
+        next_cat = CATEGORY_ORDER[(CATEGORY_ORDER.index(cur_cat) + 1) % len(CATEGORY_ORDER)]
+        updated_app = self.app.engine.override_current_category(next_cat)
+        if updated_app:
+            threading.Thread(
+                target=self.app.client.set_app_category,
+                args=(updated_app, next_cat),
+                daemon=True,
+            ).start()
 
     def _tick(self):
-        """Update dashboard every second with live data."""
+        """Update dashboard every second with live tracking & Focus countdown."""
+        if not self.winfo_exists():
+            return
         s = self.app.engine.get_status()
 
         app_name = s["app"] or "Desktop"
         cat = s["category"] or "neutral"
         title = s["title"] or "No active window"
 
-        # Category color
         cat_colors = {"productive": GREEN, "distracting": RED, "neutral": NEUTRAL_CLR}
         cat_color = cat_colors.get(cat, NEUTRAL_CLR)
 
@@ -595,28 +974,40 @@ class DashboardScreen(ctk.CTkFrame):
             self.lbl_app.configure(text=app_name, text_color=TEXT_PRIMARY)
             self.lbl_title.configure(text=title[:80])
 
-        # Timer
+        pending = s.get("pending_sync", 0)
+        self.lbl_queue.configure(text=f"QUEUED OFFLINE: {pending}" if pending else "")
+
         m, sec = divmod(s["session_seconds"], 60)
         h, m = divmod(m, 60)
-        if h > 0:
-            self.lbl_timer.configure(text=f"{h:02d}:{m:02d}:{sec:02d}")
-        else:
-            self.lbl_timer.configure(text=f"{m:02d}:{sec:02d}")
+        self.lbl_timer.configure(text=f"{h:02d}:{m:02d}:{sec:02d}" if h > 0 else f"{m:02d}:{sec:02d}")
 
-        # Category badge
-        self.lbl_cat.configure(
-            text=f"  {cat.upper()}  ",
+        self.btn_cat.configure(
+            text=cat.upper(),
             fg_color=cat_color,
             text_color=BG if cat != "neutral" else TEXT_PRIMARY,
         )
 
-        # Stats
+        # Live Focus countdown & tray tooltip
+        if self.app.blocker.focus_mode:
+            rem = self.app.blocker.focus_remaining_seconds
+            fm, fs = divmod(rem, 60)
+            fh, fm = divmod(fm, 60)
+            cd_txt = f"{fh:02d}:{fm:02d}:{fs:02d} left" if fh else f"{fm:02d}:{fs:02d} left"
+            self.lbl_focus_countdown.configure(text=cd_txt if rem > 0 else "ACTIVE")
+            self.app.tray.update_tooltip(f"POLARIS — Focus {cd_txt}" if rem > 0 else "POLARIS — Focus Active")
+        else:
+            self.lbl_focus_countdown.configure(text="")
+            self.app.tray.update_tooltip("POLARIS — Paused" if s["is_paused"] else "POLARIS — Active")
+
         self.stat_prod.configure(text=f"{s['total_productive'] // 60}m")
         self.stat_dist.configure(text=f"{s['total_distracting'] // 60}m")
         self.stat_neut.configure(text=f"{s['total_neutral'] // 60}m")
 
-        # Blocked count
-        self.lbl_blocked.configure(text=f"APPS BLOCKED: {s['apps_blocked']}")
+        rules_summary = (
+            f"BLOCKED RULES: {self.app.blocker.blocked_count} · "
+            f"ALLOWED: {self.app.blocker.allowed_count}  |  EVENTS: {s['apps_blocked']}"
+        )
+        self.lbl_blocked.configure(text=rules_summary)
 
         self.after(1000, self._tick)
 
