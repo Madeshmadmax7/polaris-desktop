@@ -1,15 +1,72 @@
 """
 LifeOS Desktop Tracker — Configuration
-All tunable parameters live here.
+All tunable parameters and persisted user settings live here.
 """
 
+import json
 import os
+from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv()
 
+APP_VERSION: str = "1.1.0"
+
+SETTINGS_DIR = Path(os.getenv("LOCALAPPDATA") or os.path.expanduser("~")) / "POLARIS"
+SETTINGS_FILE = SETTINGS_DIR / "desktop_settings.json"
+
+
+def normalize_api_url(raw_url: str) -> str:
+    """
+    Normalize a backend URL so bare hosts/origins automatically point to `/api`
+    without trailing slashes.
+    """
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        return "http://localhost:8000/api"
+    if not cleaned.startswith(("http://", "https://")):
+        host_part = cleaned.split("/", 1)[0]
+        scheme = "http://" if (
+            host_part.startswith(("localhost", "127.0.0.1", "10.", "192.168."))
+            or ":" in host_part
+        ) else "https://"
+        cleaned = scheme + cleaned
+    if not cleaned.endswith("/api"):
+        cleaned = f"{cleaned}/api"
+    return cleaned
+
+
+def load_settings() -> dict:
+    """Load persisted desktop settings JSON, returning {} on missing/corrupt file."""
+    if SETTINGS_FILE.exists():
+        try:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+    return {}
+
+
+def save_settings(updates: dict) -> dict:
+    """Merge updates into persisted desktop settings JSON and return full dict."""
+    current = load_settings()
+    current.update(updates)
+    try:
+        SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(current, f, indent=2)
+    except Exception:
+        pass
+    return current
+
+
+_saved_settings = load_settings()
+_env_or_default_api = os.getenv("LIFEOS_API_URL", "http://localhost:8000/api")
+
 # ── API ──────────────────────────────────────────────────────
-API_BASE_URL: str = os.getenv("LIFEOS_API_URL", "http://localhost:8000")
+API_BASE_URL: str = normalize_api_url(_saved_settings.get("api_base_url") or _env_or_default_api)
 LIFEOS_EMAIL: str = os.getenv("LIFEOS_EMAIL", "")
 LIFEOS_PASSWORD: str = os.getenv("LIFEOS_PASSWORD", "")
 

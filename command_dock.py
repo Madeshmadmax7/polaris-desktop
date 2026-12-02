@@ -41,13 +41,13 @@ class CommandDock(ctk.CTkToplevel):
         y = int(screen_height * 0.2) # 20% down from top
         self.geometry(f"+{x}+{y}")
         
-        # Main container with dark styling
+        # Main container with dark styling (Tkinter requires valid hex colors, not CSS rgba)
         self.container = ctk.CTkFrame(
-            self, 
+            self,
             fg_color=BG,
             corner_radius=20,
             border_width=1,
-            border_color="rgba(255,255,255,0.1)"
+            border_color="#27272a",
         )
         self.container.pack(fill="both", expand=True)
         
@@ -73,30 +73,30 @@ class CommandDock(ctk.CTkToplevel):
         
         # ESC hint
         esc_hint = ctk.CTkLabel(
-            self.search_frame, 
-            text="ESC", 
+            self.search_frame,
+            text="ESC",
             font=(FONT_FAMILY, 9, "bold"),
-            text_color=TEXT_DIM,
-            fg_color="rgba(255,255,255,0.05)",
+            text_color=TEXT_MUTED,
+            fg_color="#18181b",
             corner_radius=6,
             height=20,
-            width=30
+            width=30,
         )
         esc_hint.pack(side="right")
         
         # Separator
-        ctk.CTkFrame(self.container, fg_color="rgba(255,255,255,0.05)", height=1).pack(fill="x")
+        ctk.CTkFrame(self.container, fg_color="#18181b", height=1).pack(fill="x")
         
         # Command List (Scrollable)
         self.list_frame = ctk.CTkScrollableFrame(
-            self.container, 
+            self.container,
             fg_color="transparent",
-            corner_radius=0
+            corner_radius=0,
         )
         self.list_frame.pack(fill="both", expand=True, padx=8, pady=8)
         
         # Footer
-        ctk.CTkFrame(self.container, fg_color="rgba(255,255,255,0.05)", height=1).pack(fill="x")
+        ctk.CTkFrame(self.container, fg_color="#18181b", height=1).pack(fill="x")
         ctk.CTkLabel(
             self.container,
             text="ALT + SPACE to toggle",
