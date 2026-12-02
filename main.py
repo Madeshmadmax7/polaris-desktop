@@ -12,6 +12,7 @@ How it works:
 
 import ctypes
 import ctypes.wintypes
+import json
 import logging
 import os
 import signal
@@ -20,7 +21,8 @@ import time
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Optional
+from pathlib import Path
+from typing import Callable, Optional
 
 import psutil
 import win32gui
@@ -28,13 +30,21 @@ import win32process
 
 from api_client import LifeOSClient
 from app_resolver import resolve as resolve_app_name
-from classifier import classify, is_browser
+from classifier import classify, dynamic_cache, is_browser, save_cache
 from config import (
     FLUSH_INTERVAL_POLLS,
     IDLE_THRESHOLD_SECONDS,
     MIN_SESSION_SECONDS,
     POLL_INTERVAL_SECONDS,
+    SETTINGS_DIR,
+    load_settings,
+    save_settings,
 )
+
+QUEUE_FILE = SETTINGS_DIR / "pending_batches.json"
+MAX_PENDING_QUEUE = 500
+SENSITIVE_EXES = {"1password.exe", "bitwarden.exe", "keepass.exe", "keepassxc.exe", "lastpass.exe", "dashlane.exe"}
+SENSITIVE_TITLE_KEYWORDS = ("incognito", "inprivate", "password", "vault", "passkey")
 
 # ── Logging Setup ────────────────────────────────────────────────────────────
 def _setup_logging():
@@ -86,11 +96,13 @@ def get_idle_seconds() -> float:
 @dataclass
 class WindowSnapshot:
     """A point-in-time snapshot of the active window."""
-    exe:         str           # Raw process name, e.g. "code.exe"
-    application: str           # Friendly name, e.g. "Visual Studio Code"
-    window_title: str          # Full window title, e.g. "Polaris — App.jsx"
-    category:    str           # "productive" | "distracting" | "neutral"
-    is_browser:  bool          # True → Chrome extension handles it
+    exe:          str           # Raw process name, e.g. "code.exe"
+    application:  str           # Friendly name, e.g. "Visual Studio Code"
+    window_title: str           # Full window title, e.g. "Polaris — App.jsx"
+    category:     str           # "productive" | "distracting" | "neutral"
+    is_browser:   bool          # True → Chrome extension handles it
+    hwnd:         int = 0       # Foreground window handle
+    pid:          int = 0       # Foreground process PID
 
 
 def get_active_window() -> Optional[WindowSnapshot]:
@@ -119,6 +131,8 @@ def get_active_window() -> Optional[WindowSnapshot]:
             window_title=window_title,
             category=category,
             is_browser=browser,
+            hwnd=hwnd,
+            pid=pid,
         )
     except (psutil.NoSuchProcess, psutil.AccessDenied, Exception):
         return None
@@ -134,8 +148,9 @@ class Session:
     window_title: str
     category:     str
     started_at:   datetime
-    duration_seconds: int = 0
+    duration_seconds: int = 0      # Unflushed interval seconds
     active_seconds:   int = 0      # Excludes idle time
+    total_seconds:    int = 0      # Continuous active time shown on dashboard
     is_active:    bool = True      # False once predominantly idle
 
 
@@ -174,14 +189,17 @@ class TrackingEngine:
         engine.stop()
     """
 
-    def __init__(self, client: LifeOSClient, blocker=None):
+    def __init__(self, client: LifeOSClient, blocker=None, on_flush: Optional[Callable[[], None]] = None):
         self._client = client
         self._blocker = blocker
+        self._on_flush = on_flush
         self._thread: Optional[threading.Thread] = None
         self._running = False
         self._paused = False
+        self._redact_titles: bool = bool(load_settings().get("redact_titles", False))
 
         # Live status for GUI
+        self._current_exe: str = ""
         self._current_app: str = ""
         self._current_category: str = ""
         self._current_title: str = ""
@@ -190,6 +208,7 @@ class TrackingEngine:
         self._total_distracting: int = 0
         self._total_neutral: int = 0
         self._apps_blocked: int = 0
+        self._pending_batches: list[dict] = self._load_pending_queue()
 
     # ── Public API ───────────────────────────────────────────
 
@@ -225,9 +244,29 @@ class TrackingEngine:
     def is_paused(self) -> bool:
         return self._paused
 
+    @property
+    def redact_titles(self) -> bool:
+        return self._redact_titles
+
+    @redact_titles.setter
+    def redact_titles(self, enabled: bool):
+        self._redact_titles = bool(enabled)
+        save_settings({"redact_titles": self._redact_titles})
+
+    def override_current_category(self, category: str) -> Optional[str]:
+        """Override classification of the active tracked app cleanly and return its app name."""
+        if category not in ("productive", "neutral", "distracting") or not self._current_app:
+            return None
+        if self._current_exe:
+            dynamic_cache[self._current_exe.strip().lower()] = category
+            save_cache()
+        self._current_category = category
+        return self._current_app
+
     def get_status(self) -> dict:
         """Return current tracking status for the GUI dashboard."""
         return {
+            "exe": self._current_exe,
             "app": self._current_app,
             "category": self._current_category,
             "title": self._current_title,
@@ -236,9 +275,80 @@ class TrackingEngine:
             "total_distracting": self._total_distracting,
             "total_neutral": self._total_neutral,
             "apps_blocked": self._apps_blocked,
+            "pending_sync": len(self._pending_batches),
             "is_running": self.is_running,
             "is_paused": self._paused,
         }
+
+    # ── Offline Queue Helpers ────────────────────────────────
+
+    @staticmethod
+    def _load_pending_queue() -> list[dict]:
+        if QUEUE_FILE.exists():
+            try:
+                with open(QUEUE_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, list):
+                        return data[-MAX_PENDING_QUEUE:]
+            except Exception as e:
+                logger.debug("Could not load pending batches: %s", e)
+        return []
+
+    def _save_pending_queue(self):
+        try:
+            SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
+            trimmed = self._pending_batches[-MAX_PENDING_QUEUE:]
+            with open(QUEUE_FILE, "w", encoding="utf-8") as f:
+                json.dump(trimmed, f)
+        except Exception as e:
+            logger.debug("Could not persist pending batches: %s", e)
+
+    def _sanitize_title(self, exe: str, title: str) -> Optional[str]:
+        if not title:
+            return None
+        norm_exe = (exe or "").strip().lower()
+        lower_title = title.lower()
+        if (
+            self._redact_titles
+            or norm_exe in SENSITIVE_EXES
+            or any(kw in lower_title for kw in SENSITIVE_TITLE_KEYWORDS)
+        ):
+            return None
+        return title
+
+    def _build_session_record(self, sess: Session, duration_seconds: int, is_active: bool = True, ts: Optional[datetime] = None) -> dict:
+        timestamp = ts or sess.started_at
+        return {
+            "application": sess.application,
+            "process": sess.process,
+            "window_title": self._sanitize_title(sess.process, sess.window_title),
+            "category": sess.category,
+            "duration_seconds": int(duration_seconds),
+            "is_active": is_active,
+            "timestamp": timestamp.isoformat() if isinstance(timestamp, datetime) else str(timestamp),
+        }
+
+    def _flush_with_queue(self, new_sessions: list[dict]) -> bool:
+        """Merge offline pending sessions with new ones and persist on network failure."""
+        if not self._pending_batches and not new_sessions:
+            return True
+
+        combined = self._pending_batches + new_sessions
+        ok = self._client.flush_batch(combined)
+        if ok:
+            self._pending_batches = []
+            self._save_pending_queue()
+            if self._on_flush:
+                try:
+                    self._on_flush()
+                except Exception:
+                    pass
+            return True
+
+        self._pending_batches = combined[-MAX_PENDING_QUEUE:]
+        self._save_pending_queue()
+        logger.warning("Offline/server error — queued %d desktop sessions for retry.", len(self._pending_batches))
+        return False
 
     # ── Core Loop ────────────────────────────────────────────
 
@@ -273,21 +383,18 @@ class TrackingEngine:
             if snap and not snap.is_browser and snap.category == "unknown":
                 logger.info("Unknown app '%s' detected, querying AI for classification...", snap.application)
                 resolved_cat = self._client.classify_app(snap.application, snap.window_title)
-                from classifier import dynamic_cache
-                dynamic_cache[snap.exe] = resolved_cat
+                dynamic_cache[snap.exe.strip().lower()] = resolved_cat
+                save_cache()
                 snap.category = resolved_cat
 
             # ── Blocker check ──
             if snap and not snap.is_browser and self._blocker:
                 try:
-                    _, pid = win32process.GetWindowThreadProcessId(
-                        win32gui.GetForegroundWindow()
-                    )
                     was_blocked = self._blocker.check_and_block(
                         exe_name=snap.exe,
                         app_name=snap.application,
                         category=snap.category,
-                        pid=pid,
+                        pid=snap.pid,
                     )
                     if was_blocked:
                         self._apps_blocked += 1
@@ -297,6 +404,7 @@ class TrackingEngine:
 
             # Update live status for GUI
             if snap and not snap.is_browser:
+                self._current_exe = snap.exe
                 self._current_app = snap.application
                 self._current_category = snap.category
                 self._current_title = snap.window_title
@@ -310,39 +418,45 @@ class TrackingEngine:
                         "Idle detected (%.0fs). Pausing session: %s",
                         idle_seconds, current_session.application,
                     )
-                    completed_sessions.append({
-                        "application":    current_session.application,
-                        "process":        current_session.process,
-                        "window_title":   current_session.window_title,
-                        "category":       current_session.category,
-                        "duration_seconds": int(idle_seconds),
-                        "is_active":      False,
-                        "timestamp":      datetime.now(timezone.utc),
-                    })
+                    if current_session.duration_seconds >= MIN_SESSION_SECONDS:
+                        completed_sessions.append(
+                            self._build_session_record(
+                                current_session,
+                                current_session.duration_seconds,
+                                is_active=True,
+                            )
+                        )
+                        self._update_stats(current_session.category, current_session.duration_seconds)
+                    completed_sessions.append(
+                        self._build_session_record(
+                            current_session,
+                            int(idle_seconds),
+                            is_active=False,
+                            ts=datetime.now(timezone.utc),
+                        )
+                    )
                     current_session = None
                     current_key = None
+                    self._session_duration = 0
             else:
                 key = session_key(snap)
 
                 if key != current_key:
                     if current_session and current_session.duration_seconds >= MIN_SESSION_SECONDS:
-                        completed_sessions.append({
-                            "application":    current_session.application,
-                            "process":        current_session.process,
-                            "window_title":   current_session.window_title,
-                            "category":       current_session.category,
-                            "duration_seconds": current_session.duration_seconds,
-                            "is_active":      True,
-                            "timestamp":      current_session.started_at,
-                        })
-                        # Update stats
+                        completed_sessions.append(
+                            self._build_session_record(
+                                current_session,
+                                current_session.duration_seconds,
+                                is_active=True,
+                            )
+                        )
                         self._update_stats(current_session.category, current_session.duration_seconds)
                         logger.info(
                             "Session complete: [%s] %s -- %s | %ds",
                             current_session.category.upper(),
                             current_session.application,
                             current_session.window_title[:60],
-                            current_session.duration_seconds,
+                            current_session.total_seconds,
                         )
 
                     current_session = Session(
@@ -352,6 +466,7 @@ class TrackingEngine:
                         category=snap.category,
                         started_at=datetime.now(timezone.utc),
                         duration_seconds=POLL_INTERVAL_SECONDS,
+                        total_seconds=POLL_INTERVAL_SECONDS,
                     )
                     current_key = key
                     self._session_duration = POLL_INTERVAL_SECONDS
@@ -363,45 +478,46 @@ class TrackingEngine:
                     )
                 else:
                     current_session.duration_seconds += POLL_INTERVAL_SECONDS
-                    self._session_duration = current_session.duration_seconds
+                    current_session.total_seconds += POLL_INTERVAL_SECONDS
+                    self._session_duration = current_session.total_seconds
+                    # Keep category synced if user manually overrode it from GUI
+                    if self._current_exe == snap.exe and self._current_category:
+                        current_session.category = self._current_category
 
-            # Flush to backend
+            # Flush to backend (including any buffered offline sessions)
             if poll_count % FLUSH_INTERVAL_POLLS == 0:
                 flush_list = list(completed_sessions)
                 if current_session and current_session.duration_seconds >= MIN_SESSION_SECONDS:
-                    flush_list.append({
-                        "application":    current_session.application,
-                        "process":        current_session.process,
-                        "window_title":   current_session.window_title,
-                        "category":       current_session.category,
-                        "duration_seconds": current_session.duration_seconds,
-                        "is_active":      True,
-                        "timestamp":      current_session.started_at,
-                    })
+                    flush_list.append(
+                        self._build_session_record(
+                            current_session,
+                            current_session.duration_seconds,
+                            is_active=True,
+                        )
+                    )
+                    self._update_stats(current_session.category, current_session.duration_seconds)
                     current_session.started_at = datetime.now(timezone.utc)
                     current_session.duration_seconds = 0
 
-                if flush_list:
-                    self._client.flush_batch(flush_list)
                 completed_sessions.clear()
+                self._flush_with_queue(flush_list)
 
             time.sleep(POLL_INTERVAL_SECONDS)
 
         # Shutdown flush
         if current_session and current_session.duration_seconds >= MIN_SESSION_SECONDS:
-            completed_sessions.append({
-                "application":    current_session.application,
-                "process":        current_session.process,
-                "window_title":   current_session.window_title,
-                "category":       current_session.category,
-                "duration_seconds": current_session.duration_seconds,
-                "is_active":      True,
-                "timestamp":      current_session.started_at,
-            })
+            completed_sessions.append(
+                self._build_session_record(
+                    current_session,
+                    current_session.duration_seconds,
+                    is_active=True,
+                )
+            )
+            self._update_stats(current_session.category, current_session.duration_seconds)
 
-        if completed_sessions:
-            logger.info("Flushing %d remaining sessions before exit...", len(completed_sessions))
-            self._client.flush_batch(completed_sessions)
+        if completed_sessions or self._pending_batches:
+            logger.info("Flushing %d sessions (+%d queued) before exit...", len(completed_sessions), len(self._pending_batches))
+            self._flush_with_queue(completed_sessions)
 
         logger.info("Desktop Tracker stopped cleanly.")
 
