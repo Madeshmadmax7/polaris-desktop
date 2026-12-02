@@ -1,0 +1,27 @@
+# Environment & credentials
+.env
+*.local
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Build & Installer outputs
+build/
+dist/
+installer_output/
+*.exe
+
+# Runtime logs & local session caches
+*.log
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
