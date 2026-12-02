@@ -31,7 +31,8 @@ class BlockOverlayWindow(ctk.CTkToplevel):
     """
 
     def __init__(self, master, app_name: str, reason: str,
-                 auto_dismiss_seconds: int = 5):
+                 auto_dismiss_seconds: int = 5,
+                 remaining_text: str | None = None):
         super().__init__(master)
 
         self.title("POLARIS — Focus Mode")
@@ -92,11 +93,13 @@ class BlockOverlayWindow(ctk.CTkToplevel):
             s_font = tkfont.Font(family="Segoe UI", size=14)
         except Exception:
             s_font = tkfont.Font(size=14)
+        display_reason = reason or f"{app_name} is classified as distracting."
         canvas.create_text(cx, card_y + 195,
-                           text=f"{app_name} is classified as distracting.",
-                           fill=TEXT_MUTED_HEX, font=s_font)
-        canvas.create_text(cx, card_y + 225,
-                           text="Redirect your energy towards your goals.",
+                           text=display_reason,
+                           fill=TEXT_MUTED_HEX, font=s_font,
+                           width=card_w - 60, justify="center")
+        canvas.create_text(cx, card_y + 235,
+                           text=remaining_text or "Redirect your energy towards your goals.",
                            fill=TEXT_MUTED_HEX, font=s_font)
 
         # ── Button ──
@@ -193,6 +196,7 @@ class BlockOverlayWindow(ctk.CTkToplevel):
 # ══════════════════════════════════════════════════════════════
 
 _app_root = None  # Set by gui_app.py on startup
+_active_overlay = None
 
 
 def set_app_root(root):
@@ -202,7 +206,8 @@ def set_app_root(root):
 
 
 def show_block_overlay(app_name: str, reason: str,
-                       auto_dismiss_seconds: int = 5):
+                       auto_dismiss_seconds: int = 5,
+                       remaining_text: str | None = None):
     """
     Thread-safe: schedules overlay creation on the main Tk thread.
     Called from the blocker's background thread.
@@ -212,9 +217,22 @@ def show_block_overlay(app_name: str, reason: str,
         logger.warning("No app root set — cannot show overlay.")
         return
 
+    def _spawn():
+        global _active_overlay
+        if _active_overlay is not None:
+            try:
+                if _active_overlay.winfo_exists():
+                    _active_overlay.lift()
+                    _active_overlay.focus_force()
+                    return
+            except Exception:
+                pass
+        _active_overlay = BlockOverlayWindow(
+            root, app_name, reason, auto_dismiss_seconds, remaining_text=remaining_text
+        )
+
     try:
-        root.after(0, lambda: BlockOverlayWindow(
-            root, app_name, reason, auto_dismiss_seconds))
+        root.after(0, _spawn)
     except Exception as e:
         logger.debug("Could not show overlay: %s", e)
 

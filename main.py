@@ -395,6 +395,7 @@ class TrackingEngine:
                         app_name=snap.application,
                         category=snap.category,
                         pid=snap.pid,
+                        hwnd=snap.hwnd,
                     )
                     if was_blocked:
                         self._apps_blocked += 1

@@ -5,6 +5,7 @@ pywin32>=306          # win32gui, win32process — foreground window detection
 psutil>=5.9.0         # Process name/PID lookup
 requests>=2.31.0      # HTTP client for API calls
 python-dotenv>=1.0.0  # .env file loading
+websocket-client>=1.6.0  # Real-time WebSocket focus & rule sync
 
 # GUI & System Tray
 customtkinter>=5.2.0  # Modern dark-themed Tkinter UI

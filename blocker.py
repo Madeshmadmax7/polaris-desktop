@@ -1,63 +1,242 @@
 """
-LifeOS Desktop Agent — App Blocker
-Terminates blocked/distracting applications and shows a Windows toast notification.
+LifeOS Desktop Agent — App Blocker & Focus Shield
+Supports both blocklist blocking and strict allowlist Focus Mode.
 
-Blocking sources:
-  1. Parental blocked list (synced from backend)
-  2. Focus mode: auto-block all apps classified as 'distracting'
-
-Uses psutil to kill processes and winotify for native Windows toasts.
+Features:
+  1. Persistent local rules (`%LOCALAPPDATA%\\POLARIS\\blocker_rules.json`)
+  2. Remote parental blocked list synced from backend / WebSocket
+  3. Focus Mode timer with countdown & automatic expiry notification
+  4. Safe enforcement (`minimize` window cleanly by default, or `kill` PID)
+  5. Strict Allowlist mode (during Focus, only essential/allowed apps stay open)
 """
 
+import json
 import logging
+import os
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 import psutil
+import win32con
+import win32gui
 from winotify import Notification, audio
 
-from classifier import DISTRACTING_APPS
+from app_resolver import resolve as resolve_app_name
 from block_overlay import show_block_overlay
+from classifier import DISTRACTING_APPS
+from config import SETTINGS_DIR
 
 logger = logging.getLogger(__name__)
 
 # How often to re-fetch the blocked list from backend (seconds)
 BLOCKED_LIST_REFRESH_INTERVAL = 60
+RULES_FILE = SETTINGS_DIR / "blocker_rules.json"
+
+# Never block or minimize Polaris itself or critical Windows OS shell processes
+ALWAYS_SAFE_PROCESSES: set[str] = {
+    "explorer.exe",
+    "taskmgr.exe",
+    "dwm.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "searchhost.exe",
+    "searchapp.exe",
+    "lockapp.exe",
+    "applicationframehost.exe",
+    "systemsettings.exe",
+    "credentialuibroker.exe",
+    "consent.exe",
+    "conhost.exe",
+    "textinputhost.exe",
+    "lifeos_tracker.exe",
+}
+
+SYSTEM_NOISE_PROCESSES: set[str] = ALWAYS_SAFE_PROCESSES | {
+    "system",
+    "system idle process",
+    "registry",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "services.exe",
+    "lsass.exe",
+    "svchost.exe",
+    "fontdrvhost.exe",
+    "winlogon.exe",
+    "sihost.exe",
+    "ctfmon.exe",
+    "runtimebroker.exe",
+    "dllhost.exe",
+    "taskhostw.exe",
+    "spoolsv.exe",
+    "audiodg.exe",
+    "memory compression",
+    "wudfhost.exe",
+    "dashost.exe",
+    "searchindexer.exe",
+    "securityhealthservice.exe",
+    "msmpeng.exe",
+    "nissrv.exe",
+    "smartscreen.exe",
+    "widgetservice.exe",
+    "widgets.exe",
+    "phoneexperiencehost.exe",
+}
+
+DEFAULT_ESSENTIAL_ALLOWLIST: set[str] = {
+    "code.exe",
+    "code - insiders.exe",
+    "cursor.exe",
+    "pycharm64.exe",
+    "idea64.exe",
+    "devenv.exe",
+    "wt.exe",
+    "windowsterminal.exe",
+    "powershell.exe",
+    "windowspowershell.exe",
+    "cmd.exe",
+    "winword.exe",
+    "excel.exe",
+    "powerpnt.exe",
+    "onenote.exe",
+    "teams.exe",
+    "ms-teams.exe",
+    "zoom.exe",
+    "notion.exe",
+    "obsidian.exe",
+    "whatsapp.exe",
+    "whatsapp.root.exe",
+    # Keep browsers governed by Chrome Extension's educational Focus filter
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+}
 
 
 class AppBlocker:
     """
-    Monitors and blocks restricted desktop applications.
-
-    Usage:
-        blocker = AppBlocker(api_client=client)
-        blocker.start_sync()          # Start background sync of blocked list
-        blocker.check_and_block(snap)  # Called each poll cycle from tracker
+    Monitors and enforces desktop app rules during regular use & Focus Mode.
     """
 
-    def __init__(self, api_client=None):
+    def __init__(self, api_client=None, on_focus_change: Optional[Callable[[bool], None]] = None):
         self._api_client = api_client
-        self._blocked_apps: set[str] = set()   # e.g. {"valorant.exe", "discord.exe"}
+        self._on_focus_change = on_focus_change
+        self._own_pid = os.getpid()
+
+        self._local_blocked_apps: set[str] = set()
+        self._remote_blocked_apps: set[str] = set()
+        self._allowed_apps: set[str] = set(DEFAULT_ESSENTIAL_ALLOWLIST)
+
         self._focus_mode: bool = False
-        self._distraction_blocker_enabled: bool = True  # Distraction blocker active by default
+        self._focus_end_ts: Optional[float] = None
+        self._focus_duration_minutes: int = 25
+        self._focus_started_locally_at: float = 0.0
+
+        self._focus_shield_mode: str = "blocklist"   # "blocklist" | "allowlist"
+        self._enforcement_mode: str = "minimize"     # "minimize" | "kill"
+        self._distraction_blocker_enabled: bool = False
+
         self._sync_thread: Optional[threading.Thread] = None
         self._running = True
 
         # Track recently blocked to avoid spamming notifications
         self._recently_blocked: dict[str, float] = {}
-        self._cooldown_seconds = 30  # Don't re-notify for same app within 30s
+        self._cooldown_seconds = 15
 
-    # ── Public API ───────────────────────────────────────────
+        self._load_rules()
+
+    # ── Persistence ──────────────────────────────────────────
+
+    def _load_rules(self):
+        if not RULES_FILE.exists():
+            return
+        try:
+            with open(RULES_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data.get("blocked_apps"), list):
+                self._local_blocked_apps = {self._norm_exe(a) for a in data["blocked_apps"] if a}
+            if isinstance(data.get("allowed_apps"), list):
+                self._allowed_apps = {self._norm_exe(a) for a in data["allowed_apps"] if a}
+            if data.get("focus_shield_mode") in ("blocklist", "allowlist"):
+                self._focus_shield_mode = data["focus_shield_mode"]
+            if data.get("enforcement_mode") in ("minimize", "kill"):
+                self._enforcement_mode = data["enforcement_mode"]
+            if isinstance(data.get("distraction_blocker_enabled"), bool):
+                self._distraction_blocker_enabled = data["distraction_blocker_enabled"]
+        except Exception as e:
+            logger.debug("Could not load blocker rules: %s", e)
+
+    def _save_rules(self):
+        try:
+            SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
+            with open(RULES_FILE, "w", encoding="utf-8") as f:
+                json.dump({
+                    "blocked_apps": sorted(self._local_blocked_apps),
+                    "allowed_apps": sorted(self._allowed_apps),
+                    "focus_shield_mode": self._focus_shield_mode,
+                    "enforcement_mode": self._enforcement_mode,
+                    "distraction_blocker_enabled": self._distraction_blocker_enabled,
+                }, f, indent=2)
+        except Exception as e:
+            logger.debug("Could not save blocker rules: %s", e)
+
+    @staticmethod
+    def _norm_exe(name: str) -> str:
+        cleaned = (name or "").strip().lower()
+        if cleaned and not cleaned.endswith(".exe"):
+            cleaned += ".exe"
+        return cleaned
+
+    # ── Properties & Modes ───────────────────────────────────
 
     @property
     def focus_mode(self) -> bool:
+        if self._focus_mode and self._focus_end_ts and time.time() >= self._focus_end_ts:
+            self._expire_focus_timer()
         return self._focus_mode
 
     @focus_mode.setter
     def focus_mode(self, enabled: bool):
-        self._focus_mode = enabled
+        self._focus_mode = bool(enabled)
+        if not self._focus_mode:
+            self._focus_end_ts = None
+        else:
+            self._focus_started_locally_at = time.time()
         logger.info("Focus mode %s", "ENABLED" if enabled else "DISABLED")
+
+    @property
+    def focus_remaining_seconds(self) -> int:
+        if not self.focus_mode or not self._focus_end_ts:
+            return 0
+        return max(0, int(self._focus_end_ts - time.time()))
+
+    @property
+    def focus_duration_minutes(self) -> int:
+        return self._focus_duration_minutes
+
+    @property
+    def focus_shield_mode(self) -> str:
+        return self._focus_shield_mode
+
+    @focus_shield_mode.setter
+    def focus_shield_mode(self, mode: str):
+        if mode in ("blocklist", "allowlist"):
+            self._focus_shield_mode = mode
+            self._save_rules()
+            logger.info("Focus shield mode set to %s", mode.upper())
+
+    @property
+    def enforcement_mode(self) -> str:
+        return self._enforcement_mode
+
+    @enforcement_mode.setter
+    def enforcement_mode(self, mode: str):
+        if mode in ("minimize", "kill"):
+            self._enforcement_mode = mode
+            self._save_rules()
+            logger.info("Blocker enforcement set to %s", mode.upper())
 
     @property
     def distraction_blocker_enabled(self) -> bool:
@@ -65,91 +244,227 @@ class AppBlocker:
 
     @distraction_blocker_enabled.setter
     def distraction_blocker_enabled(self, enabled: bool):
-        self._distraction_blocker_enabled = enabled
+        self._distraction_blocker_enabled = bool(enabled)
+        self._save_rules()
         logger.info("Distraction blocker %s", "ENABLED" if enabled else "DISABLED")
 
     @property
     def blocked_count(self) -> int:
-        return len(self._blocked_apps)
+        return len(self._local_blocked_apps | self._remote_blocked_apps)
+
+    @property
+    def allowed_count(self) -> int:
+        return len(self._allowed_apps)
+
+    def start_focus_timer(self, duration_minutes: int = 25, from_remote: bool = False):
+        """Activate Focus Mode with a wall-clock countdown timer."""
+        mins = max(1, int(duration_minutes))
+        self._focus_duration_minutes = mins
+        self._focus_end_ts = time.time() + (mins * 60)
+        self._focus_mode = True
+        if not from_remote:
+            self._focus_started_locally_at = time.time()
+        logger.info("Focus timer started for %d min (mode=%s)", mins, self._focus_shield_mode)
+        if self._on_focus_change:
+            try:
+                self._on_focus_change(True)
+            except Exception:
+                pass
+
+    def stop_focus_timer(self):
+        """Stop an active Focus Mode timer."""
+        self._focus_mode = False
+        self._focus_end_ts = None
+        logger.info("Focus timer stopped.")
+        if self._on_focus_change:
+            try:
+                self._on_focus_change(False)
+            except Exception:
+                pass
+
+    def _expire_focus_timer(self):
+        self._focus_mode = False
+        self._focus_end_ts = None
+        logger.info("Focus session timer completed!")
+        self._show_notification(
+            "Focus Session Complete",
+            "Great work — your desktop Focus Shield has been lifted.",
+        )
+        if self._on_focus_change:
+            try:
+                self._on_focus_change(False)
+            except Exception:
+                pass
+
+    # ── Block & Allow List Management ────────────────────────
 
     def add_blocked_app(self, exe_name: str):
-        """Manually add an app to the local blocked list."""
-        if exe_name and exe_name.strip():
-            name = exe_name.strip().lower()
-            if not name.endswith(".exe"):
-                name += ".exe"
-            self._blocked_apps.add(name)
+        """Add an app to the persisted local blocked list."""
+        name = self._norm_exe(exe_name)
+        if name:
+            self._local_blocked_apps.add(name)
+            self._allowed_apps.discard(name)
+            self._save_rules()
             logger.info("Added to blocklist: %s", name)
 
     def remove_blocked_app(self, exe_name: str):
         """Remove an app from the local blocked list."""
-        name = exe_name.strip().lower()
-        self._blocked_apps.discard(name)
-        if not name.endswith(".exe"):
-            self._blocked_apps.discard(name + ".exe")
+        name = self._norm_exe(exe_name)
+        self._local_blocked_apps.discard(name)
+        self._save_rules()
         logger.info("Removed from blocklist: %s", name)
 
     def get_blocked_list(self) -> list[str]:
-        """Return the current blocked app list."""
-        return sorted(self._blocked_apps)
+        """Return merged local + remote blocked app executables."""
+        return sorted(self._local_blocked_apps | self._remote_blocked_apps)
 
-    def check_and_block(self, exe_name: str, app_name: str, category: str, pid: int) -> bool:
+    def get_local_blocked_list(self) -> list[str]:
+        return sorted(self._local_blocked_apps)
+
+    def add_allowed_app(self, exe_name: str):
+        """Allow an app during Strict Allowlist Focus Mode."""
+        name = self._norm_exe(exe_name)
+        if name:
+            self._allowed_apps.add(name)
+            self._local_blocked_apps.discard(name)
+            self._save_rules()
+            logger.info("Added to focus allowlist: %s", name)
+
+    def remove_allowed_app(self, exe_name: str):
+        """Remove an app from the Focus Allowlist."""
+        name = self._norm_exe(exe_name)
+        self._allowed_apps.discard(name)
+        self._save_rules()
+        logger.info("Removed from focus allowlist: %s", name)
+
+    def get_allowed_list(self) -> list[str]:
+        return sorted(self._allowed_apps)
+
+    def reset_allowed_to_defaults(self):
+        self._allowed_apps = set(DEFAULT_ESSENTIAL_ALLOWLIST)
+        self._save_rules()
+
+    def apply_remote_blocked_sync(self, domains: list[str]):
+        """Update remote blocked executables cleanly from WebSocket or HTTP sync."""
+        parsed: set[str] = set()
+        for raw in domains:
+            item = (raw or "").strip().lower()
+            if not item:
+                continue
+            if item.endswith(".exe"):
+                parsed.add(item)
+            elif "." not in item:
+                parsed.add(f"{item}.exe")
+            # Web domains (e.g. instagram.com) are enforced by the browser extension
+        self._remote_blocked_apps = parsed
+
+    @staticmethod
+    def list_running_apps() -> list[dict]:
+        """Return deduplicated list of currently running desktop apps for the UI picker."""
+        apps: dict[str, str] = {}
+        try:
+            for proc in psutil.process_iter(["pid", "name"]):
+                raw_name = proc.info.get("name") or ""
+                norm = raw_name.strip().lower()
+                if not norm or norm in SYSTEM_NOISE_PROCESSES or proc.info.get("pid") == os.getpid():
+                    continue
+                if norm not in apps:
+                    apps[norm] = resolve_app_name(raw_name)
+        except Exception as e:
+            logger.debug("Error listing running apps: %s", e)
+
+        return [
+            {"exe": exe, "name": label}
+            for exe, label in sorted(apps.items(), key=lambda kv: kv[1].lower())
+        ]
+
+    # ── Enforcement Engine ───────────────────────────────────
+
+    def _format_remaining(self) -> Optional[str]:
+        rem = self.focus_remaining_seconds
+        if rem <= 0:
+            return None
+        m, s = divmod(rem, 60)
+        h, m = divmod(m, 60)
+        return f"Focus timer: {h:02d}:{m:02d}:{s:02d} left" if h else f"Focus timer: {m:02d}:{s:02d} left"
+
+    def check_and_block(self, exe_name: str, app_name: str, category: str, pid: int, hwnd: int = 0) -> bool:
         """
-        Check if the given app should be blocked. If so, kill it and notify.
-
-        Args:
-            exe_name:  Raw process name, e.g. "valorant.exe"
-            app_name:  Friendly name, e.g. "Valorant"
-            category:  Classification: "productive" | "distracting" | "neutral"
-            pid:       Process ID
-
-        Returns:
-            True if the app was blocked (killed), False otherwise.
+        Check if the foreground app should be blocked under current rules.
+        Never blocks Polaris itself (`self._own_pid`) or essential Windows OS processes.
         """
-        normalized = exe_name.strip().lower()
+        normalized = (exe_name or "").strip().lower()
+        if not normalized or pid == self._own_pid or normalized in ALWAYS_SAFE_PROCESSES:
+            return False
+
+        # Never lock out local python dev script running Polaris GUI itself
+        if normalized in ("python.exe", "pythonw.exe") and pid == self._own_pid:
+            return False
+
+        in_focus = self.focus_mode
+        all_blocked = self._local_blocked_apps | self._remote_blocked_apps
 
         should_block = False
         reason = ""
 
-        # Check 1: Is the app in the explicit blocked list?
-        if normalized in self._blocked_apps or exe_name.lower() in self._blocked_apps:
+        # Rule 1: Explicit blocklist (always enforced)
+        if normalized in all_blocked:
             should_block = True
             reason = f"{app_name} is in your blocked applications list."
 
-        # Check 2: Distraction blocker or Focus mode — block all distracting apps
-        elif (self._focus_mode or self._distraction_blocker_enabled) and (category == "distracting" or normalized in DISTRACTING_APPS):
+        # Rule 2: Strict Allowlist mode during active Focus Session
+        elif in_focus and self._focus_shield_mode == "allowlist":
+            if normalized not in self._allowed_apps:
+                should_block = True
+                reason = f"Strict Focus Mode: only allowlisted study/work apps are accessible ({app_name} locked)."
+
+        # Rule 3: Blocklist Distraction Filter (when Focus Mode OR Distraction Blocker is ON)
+        elif (in_focus or self._distraction_blocker_enabled) and (
+            category == "distracting" or normalized in DISTRACTING_APPS
+        ):
             should_block = True
-            reason = f"{app_name} is classified as distracting and has been blocked."
+            reason = f"{app_name} is classified as distracting."
 
         if not should_block:
             return False
 
-        # Cooldown check — don't spam notifications
+        # Enforce window/process action immediately every poll
+        self._enforce_block(pid, hwnd, app_name)
+
+        # Cooldown check — avoid repeating fullscreen overlay & toast every 5 seconds
         now = time.time()
         last_blocked = self._recently_blocked.get(normalized, 0)
         if now - last_blocked < self._cooldown_seconds:
-            # Still kill it, but don't show notification again
-            self._kill_process(pid, app_name)
             return True
 
         self._recently_blocked[normalized] = now
+        show_block_overlay(
+            app_name,
+            reason,
+            auto_dismiss_seconds=5,
+            remaining_text=self._format_remaining(),
+        )
+        self._show_notification(f"{app_name} Blocked", reason)
 
-        # Show fullscreen block overlay (like Chrome extension)
-        show_block_overlay(app_name, reason, auto_dismiss_seconds=5)
-
-        # Kill the process
-        self._kill_process(pid, app_name)
-
-        # Show Windows toast notification
-        self._show_block_notification(app_name, reason)
-
-        logger.info("BLOCKED: %s (PID %d) — %s", app_name, pid, reason)
+        logger.info("BLOCKED [%s]: %s (PID %d) — %s", self._enforcement_mode, app_name, pid, reason)
         return True
+
+    def _enforce_block(self, pid: int, hwnd: int, app_name: str):
+        if self._enforcement_mode == "minimize" and hwnd:
+            try:
+                win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
+                return
+            except Exception as e:
+                logger.debug("Could not minimize %s (hwnd=%s): %s", app_name, hwnd, e)
+
+        self._kill_process(pid, app_name)
 
     # ── Background Sync ──────────────────────────────────────
 
     def start_sync(self):
         """Start background thread to periodically sync blocked list from backend."""
+        if self._sync_thread and self._sync_thread.is_alive():
+            return
         self._running = True
         self._sync_thread = threading.Thread(target=self._sync_loop, daemon=True)
         self._sync_thread.start()
@@ -169,18 +484,21 @@ class AppBlocker:
             time.sleep(BLOCKED_LIST_REFRESH_INTERVAL)
 
     def _fetch_blocked_list(self):
-        """Fetch blocked apps/sites from the backend API."""
+        """Fetch blocked apps/sites and focus state from the backend API."""
         if not self._api_client:
             return
 
         try:
-            blocked, focus_mode = self._api_client.get_blocked_apps()
-            self._focus_mode = focus_mode
+            blocked, focus_active = self._api_client.get_blocked_apps()
             if blocked is not None:
-                # Merge with any locally-added blocks
-                for app in blocked:
-                    self._blocked_apps.add(app.strip().lower())
-                logger.debug("Synced %d blocked apps from backend.", len(blocked))
+                self.apply_remote_blocked_sync(blocked)
+
+            # Reconcile backend focus flag without clobbering a brand-new local start
+            recently_started = (time.time() - self._focus_started_locally_at) < 12
+            if focus_active and not self._focus_mode:
+                self.start_focus_timer(self._focus_duration_minutes, from_remote=True)
+            elif not focus_active and self._focus_mode and not recently_started:
+                self.stop_focus_timer()
         except Exception as e:
             logger.debug("Blocked list sync error: %s", e)
 
@@ -194,7 +512,7 @@ class AppBlocker:
             proc.kill()
             logger.info("Killed process: %s (PID %d)", app_name, pid)
         except psutil.NoSuchProcess:
-            pass  # Already gone
+            pass
         except psutil.AccessDenied:
             logger.warning("Access denied killing %s (PID %d). Run as admin.", app_name, pid)
         except Exception as e:
@@ -203,13 +521,13 @@ class AppBlocker:
     # ── Windows Toast Notification ───────────────────────────
 
     @staticmethod
-    def _show_block_notification(app_name: str, reason: str):
+    def _show_notification(title: str, msg: str):
         """Show a native Windows toast notification."""
         try:
             toast = Notification(
-                app_id="LifeOS Desktop Agent",
-                title=f"🚫 {app_name} Blocked",
-                msg=reason,
+                app_id="POLARIS Desktop Agent",
+                title=title,
+                msg=msg,
                 duration="short",
             )
             toast.set_audio(audio.Default, loop=False)
