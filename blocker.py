@@ -20,11 +20,12 @@ from typing import Callable, Optional
 import psutil
 import win32con
 import win32gui
+import win32process
 from winotify import Notification, audio
 
 from app_resolver import resolve as resolve_app_name
 from block_overlay import show_block_overlay
-from classifier import DISTRACTING_APPS
+from classifier import DISTRACTING_APPS, classify, is_browser
 from config import SETTINGS_DIR
 
 logger = logging.getLogger(__name__)
@@ -133,6 +134,8 @@ class AppBlocker:
         self._focus_end_ts: Optional[float] = None
         self._focus_duration_minutes: int = 25
         self._focus_started_locally_at: float = 0.0
+        self._break_end_ts: Optional[float] = None
+        self._break_minutes: int = 5
 
         self._focus_shield_mode: str = "blocklist"   # "blocklist" | "allowlist"
         self._enforcement_mode: str = "minimize"     # "minimize" | "kill"
@@ -165,6 +168,13 @@ class AppBlocker:
                 self._enforcement_mode = data["enforcement_mode"]
             if isinstance(data.get("distraction_blocker_enabled"), bool):
                 self._distraction_blocker_enabled = data["distraction_blocker_enabled"]
+            if isinstance(data.get("focus_duration_minutes"), int) and data["focus_duration_minutes"] > 0:
+                self._focus_duration_minutes = data["focus_duration_minutes"]
+            saved_end = data.get("focus_end_ts")
+            if isinstance(saved_end, (int, float)) and saved_end > time.time():
+                self._focus_end_ts = float(saved_end)
+                self._focus_mode = True
+                logger.info("Restored active Focus timer from disk (%ds left)", self.focus_remaining_seconds)
         except Exception as e:
             logger.debug("Could not load blocker rules: %s", e)
 
@@ -178,6 +188,8 @@ class AppBlocker:
                     "focus_shield_mode": self._focus_shield_mode,
                     "enforcement_mode": self._enforcement_mode,
                     "distraction_blocker_enabled": self._distraction_blocker_enabled,
+                    "focus_duration_minutes": self._focus_duration_minutes,
+                    "focus_end_ts": self._focus_end_ts if self._focus_mode else None,
                 }, f, indent=2)
         except Exception as e:
             logger.debug("Could not save blocker rules: %s", e)
@@ -257,13 +269,15 @@ class AppBlocker:
         return len(self._allowed_apps)
 
     def start_focus_timer(self, duration_minutes: int = 25, from_remote: bool = False):
-        """Activate Focus Mode with a wall-clock countdown timer."""
+        """Activate Focus Mode with a persisted wall-clock countdown timer."""
         mins = max(1, int(duration_minutes))
         self._focus_duration_minutes = mins
         self._focus_end_ts = time.time() + (mins * 60)
         self._focus_mode = True
+        self._break_end_ts = None
         if not from_remote:
             self._focus_started_locally_at = time.time()
+        self._save_rules()
         logger.info("Focus timer started for %d min (mode=%s)", mins, self._focus_shield_mode)
         if self._on_focus_change:
             try:
@@ -272,9 +286,10 @@ class AppBlocker:
                 pass
 
     def stop_focus_timer(self):
-        """Stop an active Focus Mode timer."""
+        """Stop an active Focus Mode timer cleanly."""
         self._focus_mode = False
         self._focus_end_ts = None
+        self._save_rules()
         logger.info("Focus timer stopped.")
         if self._on_focus_change:
             try:
@@ -282,13 +297,28 @@ class AppBlocker:
             except Exception:
                 pass
 
+    @property
+    def break_remaining_seconds(self) -> int:
+        if not self._break_end_ts:
+            return 0
+        rem = int(self._break_end_ts - time.time())
+        if rem <= 0:
+            self._break_end_ts = None
+            return 0
+        return rem
+
+    def dismiss_break(self):
+        self._break_end_ts = None
+
     def _expire_focus_timer(self):
         self._focus_mode = False
         self._focus_end_ts = None
+        self._break_end_ts = time.time() + (self._break_minutes * 60)
+        self._save_rules()
         logger.info("Focus session timer completed!")
         self._show_notification(
             "Focus Session Complete",
-            "Great work — your desktop Focus Shield has been lifted.",
+            f"Great work — enjoy a {self._break_minutes} min break before your next sprint.",
         )
         if self._on_focus_change:
             try:
@@ -448,6 +478,46 @@ class AppBlocker:
 
         logger.info("BLOCKED [%s]: %s (PID %d) — %s", self._enforcement_mode, app_name, pid, reason)
         return True
+
+    def sweep_visible_windows(self) -> int:
+        """
+        Inspect all visible, non-minimized top-level windows (covers secondary monitors
+        & background open distractions) and enforce active rules. Returns count blocked.
+        """
+        all_blocked = self._local_blocked_apps | self._remote_blocked_apps
+        if not (self.focus_mode or self._distraction_blocker_enabled or all_blocked):
+            return 0
+
+        blocked_hits = 0
+
+        def _visit(hwnd, _param):
+            nonlocal blocked_hits
+            try:
+                if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+                    return True
+                title = (win32gui.GetWindowText(hwnd) or "").strip()
+                if not title:
+                    return True
+                _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                if not pid or pid == self._own_pid:
+                    return True
+                exe = psutil.Process(pid).name()
+                norm_exe = exe.strip().lower()
+                if is_browser(norm_exe) and norm_exe not in all_blocked:
+                    return True
+                app_name = resolve_app_name(exe)
+                cat = classify(exe, title)
+                if self.check_and_block(exe, app_name, cat, pid, hwnd=hwnd):
+                    blocked_hits += 1
+            except Exception:
+                pass
+            return True
+
+        try:
+            win32gui.EnumWindows(_visit, None)
+        except Exception as e:
+            logger.debug("Window sweep skipped: %s", e)
+        return blocked_hits
 
     def _enforce_block(self, pid: int, hwnd: int, app_name: str):
         if self._enforcement_mode == "minimize" and hwnd:
