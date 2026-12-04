@@ -71,8 +71,9 @@ LIFEOS_EMAIL: str = os.getenv("LIFEOS_EMAIL", "")
 LIFEOS_PASSWORD: str = os.getenv("LIFEOS_PASSWORD", "")
 
 # ── Polling ──────────────────────────────────────────────────
-POLL_INTERVAL_SECONDS: int = 5          # How often to sample the active window
-FLUSH_INTERVAL_POLLS: int = 6          # Flush to API every N polls (= 30 sec default)
+POLL_INTERVAL_SECONDS: int = 5          # Standard foreground sample interval
+FOCUS_POLL_INTERVAL_SECONDS: float = 1.5  # Tighter enforcement interval during Focus Mode
+FLUSH_INTERVAL_POLLS: int = 6          # Flush every ~30s (= FLUSH_INTERVAL_POLLS * POLL_INTERVAL_SECONDS)
 
 # ── Idle Detection ───────────────────────────────────────────
 IDLE_THRESHOLD_SECONDS: int = 300      # 5 minutes — pause tracking beyond this

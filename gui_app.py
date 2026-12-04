@@ -14,6 +14,11 @@ import winreg
 import customtkinter as ctk
 from PIL import Image, ImageDraw
 import keyboard
+import win32api
+import win32con
+import win32event
+import win32gui
+import winerror
 
 from api_client import LifeOSClient
 from block_overlay import set_app_root
@@ -44,9 +49,52 @@ INPUT_BG = "#0d0d0d"
 INPUT_BORDER = "#1a1a1a"
 
 FONT_FAMILY = "Segoe UI"
+WINDOW_TITLE = "POLARIS — Desktop Agent"
+MUTEX_NAME = "Local\\POLARISDesktopAgentSingleInstanceMutex"
 STARTUP_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_APP_NAME = "POLARISDesktopAgent"
 CATEGORY_ORDER = ["productive", "neutral", "distracting"]
+
+_INSTANCE_MUTEX = None
+
+
+def acquire_single_instance_mutex() -> bool:
+    """
+    Create a named Windows mutex so launching a second copy restores the running
+    instance instead of spawning duplicate tray icons and tracking loops.
+    """
+    global _INSTANCE_MUTEX
+    try:
+        handle = win32event.CreateMutex(None, False, MUTEX_NAME)
+        if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+            if handle:
+                win32api.CloseHandle(handle)
+            _focus_existing_window()
+            return False
+        _INSTANCE_MUTEX = handle
+    except Exception:
+        pass
+    return True
+
+
+def _focus_existing_window():
+    try:
+        hwnd = win32gui.FindWindow(None, WINDOW_TITLE)
+        if hwnd:
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            win32gui.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def release_single_instance_mutex():
+    global _INSTANCE_MUTEX
+    if _INSTANCE_MUTEX:
+        try:
+            win32api.CloseHandle(_INSTANCE_MUTEX)
+        except Exception:
+            pass
+        _INSTANCE_MUTEX = None
 
 
 def _make_round_icon(size=128):
@@ -98,7 +146,7 @@ class LifeOSApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("POLARIS — Desktop Agent")
+        self.title(WINDOW_TITLE)
         self.geometry("580x880")
         self.minsize(520, 760)
         self.resizable(True, True)
@@ -212,14 +260,26 @@ class LifeOSApp(ctk.CTk):
 
         self._safe_after(_open_recovery)
 
-    def stop_focus(self):
-        self.blocker.stop_focus_timer()
+    def stop_focus(self, from_remote: bool = False) -> bool:
+        if not from_remote and not self.blocker.can_stop_focus_early():
+            rem = self.blocker.focus_remaining_seconds
+            rm, rs = divmod(rem, 60)
+            messagebox.showinfo(
+                "Strict Focus Lock Active",
+                f"Strict Lock prevents ending Focus Mode early ({rm}m {rs:02d}s remaining).",
+            )
+            self._sync_dashboard_switches()
+            return False
+
+        self.blocker.stop_focus_timer(force=from_remote)
         self._sync_dashboard_switches()
 
-        def _sync():
-            self.client.stop_focus_session()
+        if not from_remote:
+            def _sync():
+                self.client.stop_focus_session()
 
-        threading.Thread(target=_sync, daemon=True).start()
+            threading.Thread(target=_sync, daemon=True).start()
+        return True
 
     def _on_blocker_focus_change(self, active: bool):
         self._safe_after(self._sync_dashboard_switches)
@@ -236,7 +296,7 @@ class LifeOSApp(ctk.CTk):
 
     def _on_ws_focus_stop(self, data: dict):
         def _apply():
-            self.blocker.stop_focus_timer()
+            self.blocker.stop_focus_timer(force=True)
             domains = data.get("default_blocked") or []
             self.blocker.apply_remote_blocked_sync(domains)
             self._sync_dashboard_switches()
@@ -327,6 +387,7 @@ class LifeOSApp(ctk.CTk):
         self.blocker.stop_sync()
         self.ws_client.stop()
         self.tray.stop()
+        release_single_instance_mutex()
         self.destroy()
         os._exit(0)
 
@@ -361,10 +422,12 @@ class LifeOSApp(ctk.CTk):
                 executable = sys.executable
                 args = f'"{os.path.abspath(sys.argv[0])}" ' + " ".join(sys.argv[1:])
 
+            release_single_instance_mutex()
             ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", executable, args, None, 1)
             if ret > 32:
                 sys.exit(0)
             else:
+                acquire_single_instance_mutex()
                 self._show_dashboard()
 
     def _show_dashboard(self):
@@ -676,10 +739,11 @@ class DashboardScreen(ctk.CTkFrame):
         self.lbl_focus_countdown.pack(side="left", padx=12)
 
         self.focus_var = ctk.StringVar(value="on" if self.app.blocker.focus_mode else "off")
-        ctk.CTkSwitch(
+        self.focus_switch = ctk.CTkSwitch(
             focus_inner, text="", variable=self.focus_var, onvalue="on", offvalue="off",
             command=self._toggle_focus, progress_color=GREEN, width=48,
-        ).pack(side="right")
+        )
+        self.focus_switch.pack(side="right")
 
         # Duration presets + custom minutes input
         dur_row = ctk.CTkFrame(focus_card, fg_color="transparent")
@@ -739,7 +803,21 @@ class DashboardScreen(ctk.CTkFrame):
         )
         self.btn_enforce_mode.pack(side="right", fill="x", expand=True, padx=(6, 0))
 
-        # Always-on Distraction Blocker Switch
+        # Always-on Distraction Blocker + Strict Focus Lock Switches
+        strict_inner = ctk.CTkFrame(focus_card, fg_color="transparent")
+        strict_inner.pack(fill="x", padx=24, pady=(4, 6))
+        ctk.CTkLabel(
+            strict_inner, text="STRICT FOCUS LOCK (NO EARLY STOP)",
+            font=(FONT_FAMILY, 9, "bold"), text_color=TEXT_MUTED, anchor="w",
+        ).pack(side="left")
+        self.strict_lock_var = ctk.StringVar(
+            value="on" if self.app.blocker.strict_lock else "off"
+        )
+        ctk.CTkSwitch(
+            strict_inner, text="", variable=self.strict_lock_var, onvalue="on", offvalue="off",
+            command=self._toggle_strict_lock, progress_color=AMBER, width=48,
+        ).pack(side="right")
+
         dist_inner = ctk.CTkFrame(focus_card, fg_color="transparent")
         dist_inner.pack(fill="x", padx=24, pady=(6, 8))
         ctk.CTkLabel(
@@ -920,6 +998,9 @@ class DashboardScreen(ctk.CTkFrame):
             self.status_pill.configure(text="ACTIVE", text_color=GREEN)
 
         self.focus_var.set("on" if self.app.blocker.focus_mode else "off")
+        locked = not self.app.blocker.can_stop_focus_early()
+        self.focus_switch.configure(state="disabled" if locked else "normal")
+        self.strict_lock_var.set("on" if self.app.blocker.strict_lock else "off")
         self.dist_blocker_var.set("on" if self.app.blocker.distraction_blocker_enabled else "off")
 
         for mins, btn in self.dur_buttons.items():
@@ -1009,6 +1090,10 @@ class DashboardScreen(ctk.CTkFrame):
 
     def _toggle_distraction_blocker(self):
         self.app.blocker.distraction_blocker_enabled = (self.dist_blocker_var.get() == "on")
+
+    def _toggle_strict_lock(self):
+        self.app.blocker.strict_lock = (self.strict_lock_var.get() == "on")
+        self.sync_control_states()
 
     def _toggle_redact(self):
         self.app.engine.redact_titles = (self.redact_var.get() == "on")
@@ -1131,5 +1216,7 @@ class DashboardScreen(ctk.CTkFrame):
 # ══════════════════════════════════════════════════════════════
 
 if __name__ == "__main__":
+    if not acquire_single_instance_mutex():
+        sys.exit(0)
     app = LifeOSApp()
     app.mainloop()

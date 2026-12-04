@@ -33,6 +33,7 @@ from app_resolver import resolve as resolve_app_name
 from classifier import classify, dynamic_cache, is_browser, save_cache
 from config import (
     FLUSH_INTERVAL_POLLS,
+    FOCUS_POLL_INTERVAL_SECONDS,
     IDLE_THRESHOLD_SECONDS,
     MIN_SESSION_SECONDS,
     POLL_INTERVAL_SECONDS,
@@ -407,13 +408,22 @@ class TrackingEngine:
         was_idle: bool = False
         idle_peak_seconds: int = 0
         pre_idle_app: str = "Desktop"
+        flush_interval_seconds = FLUSH_INTERVAL_POLLS * POLL_INTERVAL_SECONDS
+        last_tick_mono = time.monotonic()
+        last_flush_mono = last_tick_mono
 
         while self._running:
             poll_count += 1
+            now_mono = time.monotonic()
+            elapsed_seconds = max(1, min(int(round(now_mono - last_tick_mono)), POLL_INTERVAL_SECONDS * 2))
+            last_tick_mono = now_mono
+
+            focus_active = bool(self._blocker and self._blocker.focus_mode)
+            loop_sleep = FOCUS_POLL_INTERVAL_SECONDS if focus_active else POLL_INTERVAL_SECONDS
 
             # If paused, just sleep and continue
             if self._paused:
-                time.sleep(POLL_INTERVAL_SECONDS)
+                time.sleep(loop_sleep)
                 continue
 
             idle_seconds = get_idle_seconds()
@@ -466,7 +476,7 @@ class TrackingEngine:
                 except Exception:
                     pass
 
-            if self._blocker and poll_count % 3 == 0:
+            if self._blocker and (focus_active or poll_count % 3 == 0):
                 try:
                     self._apps_blocked += self._blocker.sweep_visible_windows()
                 except Exception:
@@ -535,11 +545,11 @@ class TrackingEngine:
                         window_title=snap.window_title,
                         category=snap.category,
                         started_at=datetime.now(timezone.utc),
-                        duration_seconds=POLL_INTERVAL_SECONDS,
-                        total_seconds=POLL_INTERVAL_SECONDS,
+                        duration_seconds=elapsed_seconds,
+                        total_seconds=elapsed_seconds,
                     )
                     current_key = key
-                    self._session_duration = POLL_INTERVAL_SECONDS
+                    self._session_duration = elapsed_seconds
                     logger.info(
                         "Now tracking: [%s] %s -- %s",
                         snap.category.upper(),
@@ -547,15 +557,16 @@ class TrackingEngine:
                         snap.window_title[:70],
                     )
                 else:
-                    current_session.duration_seconds += POLL_INTERVAL_SECONDS
-                    current_session.total_seconds += POLL_INTERVAL_SECONDS
+                    current_session.duration_seconds += elapsed_seconds
+                    current_session.total_seconds += elapsed_seconds
                     self._session_duration = current_session.total_seconds
                     # Keep category synced if user manually overrode it from GUI
                     if self._current_exe == snap.exe and self._current_category:
                         current_session.category = self._current_category
 
-            # Flush to backend (including any buffered offline sessions)
-            if poll_count % FLUSH_INTERVAL_POLLS == 0:
+            # Flush to backend on consistent ~30s wall-clock intervals regardless of Focus poll rate
+            if (now_mono - last_flush_mono) >= flush_interval_seconds:
+                last_flush_mono = now_mono
                 flush_list = list(completed_sessions)
                 if current_session and current_session.duration_seconds >= MIN_SESSION_SECONDS:
                     flush_list.append(
@@ -572,7 +583,7 @@ class TrackingEngine:
                 completed_sessions.clear()
                 self._flush_with_queue(flush_list)
 
-            time.sleep(POLL_INTERVAL_SECONDS)
+            time.sleep(loop_sleep)
 
         # Shutdown flush
         if current_session and current_session.duration_seconds >= MIN_SESSION_SECONDS:

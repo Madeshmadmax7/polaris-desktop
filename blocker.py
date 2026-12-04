@@ -140,6 +140,7 @@ class AppBlocker:
         self._focus_shield_mode: str = "blocklist"   # "blocklist" | "allowlist"
         self._enforcement_mode: str = "minimize"     # "minimize" | "kill"
         self._distraction_blocker_enabled: bool = False
+        self._strict_lock: bool = False
 
         self._sync_thread: Optional[threading.Thread] = None
         self._running = True
@@ -168,6 +169,8 @@ class AppBlocker:
                 self._enforcement_mode = data["enforcement_mode"]
             if isinstance(data.get("distraction_blocker_enabled"), bool):
                 self._distraction_blocker_enabled = data["distraction_blocker_enabled"]
+            if isinstance(data.get("strict_lock"), bool):
+                self._strict_lock = data["strict_lock"]
             if isinstance(data.get("focus_duration_minutes"), int) and data["focus_duration_minutes"] > 0:
                 self._focus_duration_minutes = data["focus_duration_minutes"]
             saved_end = data.get("focus_end_ts")
@@ -188,6 +191,7 @@ class AppBlocker:
                     "focus_shield_mode": self._focus_shield_mode,
                     "enforcement_mode": self._enforcement_mode,
                     "distraction_blocker_enabled": self._distraction_blocker_enabled,
+                    "strict_lock": self._strict_lock,
                     "focus_duration_minutes": self._focus_duration_minutes,
                     "focus_end_ts": self._focus_end_ts if self._focus_mode else None,
                 }, f, indent=2)
@@ -261,6 +265,20 @@ class AppBlocker:
         logger.info("Distraction blocker %s", "ENABLED" if enabled else "DISABLED")
 
     @property
+    def strict_lock(self) -> bool:
+        return self._strict_lock
+
+    @strict_lock.setter
+    def strict_lock(self, enabled: bool):
+        self._strict_lock = bool(enabled)
+        self._save_rules()
+        logger.info("Strict Focus Lock %s", "ENABLED" if enabled else "DISABLED")
+
+    def can_stop_focus_early(self) -> bool:
+        """Returns False when Strict Lock prevents stopping an active timed session early."""
+        return not (self._strict_lock and self.focus_mode and self.focus_remaining_seconds > 0)
+
+    @property
     def blocked_count(self) -> int:
         return len(self._local_blocked_apps | self._remote_blocked_apps)
 
@@ -285,8 +303,11 @@ class AppBlocker:
             except Exception:
                 pass
 
-    def stop_focus_timer(self):
-        """Stop an active Focus Mode timer cleanly."""
+    def stop_focus_timer(self, force: bool = False) -> bool:
+        """Stop an active Focus Mode timer cleanly unless Strict Lock blocks early stop."""
+        if not force and not self.can_stop_focus_early():
+            logger.info("Stop blocked by Strict Focus Lock (%ds remaining).", self.focus_remaining_seconds)
+            return False
         self._focus_mode = False
         self._focus_end_ts = None
         self._save_rules()
@@ -296,6 +317,7 @@ class AppBlocker:
                 self._on_focus_change(False)
             except Exception:
                 pass
+        return True
 
     @property
     def break_remaining_seconds(self) -> int:
