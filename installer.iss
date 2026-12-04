@@ -5,13 +5,13 @@
 
 [Setup]
 AppName=POLARIS Desktop Agent
-AppVersion=1.0.0
+AppVersion=1.1.0
 AppPublisher=LifeOS
 AppPublisherURL=http://localhost:5173
 DefaultDirName={autopf}\POLARIS Desktop Agent
 DefaultGroupName=POLARIS
 OutputDir=installer_output
-OutputBaseFilename=POLARIS_Setup_v1.0.0
+OutputBaseFilename=POLARIS_Setup_v1.1.0
 SetupIconFile=
 Compression=lzma2
 SolidCompression=yes
