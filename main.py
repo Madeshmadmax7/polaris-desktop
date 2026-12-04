@@ -189,14 +189,23 @@ class TrackingEngine:
         engine.stop()
     """
 
-    def __init__(self, client: LifeOSClient, blocker=None, on_flush: Optional[Callable[[], None]] = None):
+    def __init__(
+        self,
+        client: LifeOSClient,
+        blocker=None,
+        on_flush: Optional[Callable[[], None]] = None,
+        on_idle_return: Optional[Callable[[int, str], None]] = None,
+    ):
         self._client = client
         self._blocker = blocker
         self._on_flush = on_flush
+        self._on_idle_return = on_idle_return
         self._thread: Optional[threading.Thread] = None
         self._running = False
         self._paused = False
         self._redact_titles: bool = bool(load_settings().get("redact_titles", False))
+        self._idle_recovery_prompt: bool = bool(load_settings().get("idle_recovery_prompt", True))
+        self._queue_lock = threading.Lock()
 
         # Live status for GUI
         self._current_exe: str = ""
@@ -252,6 +261,34 @@ class TrackingEngine:
     def redact_titles(self, enabled: bool):
         self._redact_titles = bool(enabled)
         save_settings({"redact_titles": self._redact_titles})
+
+    @property
+    def idle_recovery_prompt(self) -> bool:
+        return self._idle_recovery_prompt
+
+    @idle_recovery_prompt.setter
+    def idle_recovery_prompt(self, enabled: bool):
+        self._idle_recovery_prompt = bool(enabled)
+        save_settings({"idle_recovery_prompt": self._idle_recovery_prompt})
+
+    def log_offline_activity(self, label: str, duration_minutes: int, category: str = "productive") -> bool:
+        """Manually log offline study/work time (synced or queued if offline)."""
+        mins = max(1, min(int(duration_minutes), 480))
+        cat = category if category in ("productive", "neutral", "distracting") else "productive"
+        clean_label = (label or "Offline Focus").strip()[:80] or "Offline Focus"
+        seconds = mins * 60
+
+        record = {
+            "application": f"Offline · {clean_label}",
+            "process": "offline",
+            "window_title": clean_label,
+            "category": cat,
+            "duration_seconds": seconds,
+            "is_active": True,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        self._update_stats(cat, seconds)
+        return self._flush_with_queue([record])
 
     def override_current_category(self, category: str) -> Optional[str]:
         """Override classification of the active tracked app cleanly and return its app name."""
@@ -330,25 +367,26 @@ class TrackingEngine:
 
     def _flush_with_queue(self, new_sessions: list[dict]) -> bool:
         """Merge offline pending sessions with new ones and persist on network failure."""
-        if not self._pending_batches and not new_sessions:
-            return True
+        with self._queue_lock:
+            if not self._pending_batches and not new_sessions:
+                return True
 
-        combined = self._pending_batches + new_sessions
-        ok = self._client.flush_batch(combined)
-        if ok:
-            self._pending_batches = []
+            combined = self._pending_batches + new_sessions
+            ok = self._client.flush_batch(combined)
+            if ok:
+                self._pending_batches = []
+                self._save_pending_queue()
+                if self._on_flush:
+                    try:
+                        self._on_flush()
+                    except Exception:
+                        pass
+                return True
+
+            self._pending_batches = combined[-MAX_PENDING_QUEUE:]
             self._save_pending_queue()
-            if self._on_flush:
-                try:
-                    self._on_flush()
-                except Exception:
-                    pass
-            return True
-
-        self._pending_batches = combined[-MAX_PENDING_QUEUE:]
-        self._save_pending_queue()
-        logger.warning("Offline/server error — queued %d desktop sessions for retry.", len(self._pending_batches))
-        return False
+            logger.warning("Offline/server error — queued %d desktop sessions for retry.", len(self._pending_batches))
+            return False
 
     # ── Core Loop ────────────────────────────────────────────
 
@@ -366,6 +404,9 @@ class TrackingEngine:
         current_key: Optional[str] = None
         completed_sessions: list[dict] = []
         poll_count: int = 0
+        was_idle: bool = False
+        idle_peak_seconds: int = 0
+        pre_idle_app: str = "Desktop"
 
         while self._running:
             poll_count += 1
@@ -377,6 +418,28 @@ class TrackingEngine:
 
             idle_seconds = get_idle_seconds()
             user_is_idle = idle_seconds >= IDLE_THRESHOLD_SECONDS
+            if user_is_idle:
+                if not was_idle:
+                    was_idle = True
+                    idle_peak_seconds = int(idle_seconds)
+                    pre_idle_app = self._current_app or "Desktop"
+                else:
+                    idle_peak_seconds = max(idle_peak_seconds, int(idle_seconds))
+            elif was_idle:
+                recovered_seconds = idle_peak_seconds
+                last_app = pre_idle_app
+                was_idle = False
+                idle_peak_seconds = 0
+                if (
+                    self._idle_recovery_prompt
+                    and self._on_idle_return
+                    and recovered_seconds >= IDLE_THRESHOLD_SECONDS
+                ):
+                    try:
+                        self._on_idle_return(recovered_seconds, last_app)
+                    except Exception:
+                        pass
+
             snap = get_active_window()
 
             # NLP classification for unknown apps
@@ -387,7 +450,7 @@ class TrackingEngine:
                 save_cache()
                 snap.category = resolved_cat
 
-            # ── Blocker check ──
+            # ── Blocker check (foreground + periodic visible-window sweep) ──
             if snap and not snap.is_browser and self._blocker:
                 try:
                     was_blocked = self._blocker.check_and_block(
@@ -400,6 +463,12 @@ class TrackingEngine:
                     if was_blocked:
                         self._apps_blocked += 1
                         snap = None  # Skip tracking this poll
+                except Exception:
+                    pass
+
+            if self._blocker and poll_count % 3 == 0:
+                try:
+                    self._apps_blocked += self._blocker.sweep_visible_windows()
                 except Exception:
                     pass
 
