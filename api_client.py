@@ -342,29 +342,34 @@ class LifeOSClient:
             logger.error("Failed to stop focus session: %s", e)
             return False
 
-    def get_today_summary(self) -> Optional[dict]:
-        """Fetch today's combined cross-device productivity summary."""
+    def _get_json(self, path: str, params: Optional[dict] = None, timeout: int = 6) -> Optional[dict]:
+        """Execute an authenticated GET request returning parsed JSON or None."""
         try:
-            resp = self._auth_request("GET", "/productivity/today", timeout=6)
+            resp = self._auth_request("GET", path, timeout=timeout, params=params)
             if resp is None:
                 return None
             resp.raise_for_status()
             return resp.json()
         except Exception as e:
-            logger.debug("Failed to fetch today summary: %s", e)
+            logger.debug("GET %s failed: %s", path, e)
             return None
+
+    def get_today_summary(self) -> Optional[dict]:
+        """Fetch today's combined cross-device productivity summary."""
+        return self._get_json("/productivity/today")
 
     def get_streak(self) -> Optional[dict]:
         """Fetch current learning/focus streak from backend."""
-        try:
-            resp = self._auth_request("GET", "/productivity/streak", timeout=6)
-            if resp is None:
-                return None
-            resp.raise_for_status()
-            return resp.json()
-        except Exception as e:
-            logger.debug("Failed to fetch streak: %s", e)
-            return None
+        return self._get_json("/productivity/streak")
+
+    def get_dashboard_stats(self, start: Optional[str] = None, end: Optional[str] = None) -> Optional[dict]:
+        """Fetch detailed today per-site / per-app breakdown from `/productivity/dashboard-stats`."""
+        params = {}
+        if start:
+            params["start"] = start
+        if end:
+            params["end"] = end
+        return self._get_json("/productivity/dashboard-stats", params=params or None, timeout=8)
 
     def set_app_category(self, app_name: str, category: str) -> bool:
         """Persist a custom app classification override (`productive|neutral|distracting`)."""
