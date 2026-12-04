@@ -11,7 +11,7 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 import requests
 
@@ -342,7 +342,7 @@ class LifeOSClient:
             logger.error("Failed to stop focus session: %s", e)
             return False
 
-    def _get_json(self, path: str, params: Optional[dict] = None, timeout: int = 6) -> Optional[dict]:
+    def _get_json(self, path: str, params: Optional[dict] = None, timeout: int = 6) -> Any:
         """Execute an authenticated GET request returning parsed JSON or None."""
         try:
             resp = self._auth_request("GET", path, timeout=timeout, params=params)
@@ -370,6 +370,49 @@ class LifeOSClient:
         if end:
             params["end"] = end
         return self._get_json("/productivity/dashboard-stats", params=params or None, timeout=8)
+
+    def get_study_plans(self) -> list[dict]:
+        """Fetch the authenticated user's study plans."""
+        data = self._get_json("/ai/study-plans", timeout=8)
+        return data if isinstance(data, list) else []
+
+    def get_study_plan_progress(self, plan_id: str) -> Optional[dict]:
+        """Fetch chapter-by-chapter completion progress for a study plan."""
+        if not plan_id:
+            return None
+        data = self._get_json(f"/ai/study-plan/{plan_id}/progress", timeout=8)
+        return data if isinstance(data, dict) else None
+
+    def get_quests(self) -> list[dict]:
+        """Fetch today's daily quests and live progress for the user."""
+        data = self._get_json("/gamification/quests", timeout=8)
+        return data if isinstance(data, list) else []
+
+    def get_gamification_profile(self) -> Optional[dict]:
+        """Fetch XP, level, badge count, and completed chapter totals."""
+        data = self._get_json("/gamification/profile", timeout=6)
+        return data if isinstance(data, dict) else None
+
+    def get_notifications(self, limit: int = 20) -> Optional[dict]:
+        """Fetch recent notifications and unread count for desktop toast relay."""
+        data = self._get_json("/notifications", params={"limit": limit}, timeout=6)
+        return data if isinstance(data, dict) else None
+
+    def mark_notification_read(self, notification_id: str) -> bool:
+        """Mark a single notification as read on the backend."""
+        if not notification_id:
+            return False
+        try:
+            resp = self._auth_request(
+                "POST", f"/notifications/{notification_id}/read", timeout=6
+            )
+            if resp is None:
+                return False
+            resp.raise_for_status()
+            return True
+        except Exception as e:
+            logger.debug("Failed to mark notification '%s' read: %s", notification_id, e)
+            return False
 
     def set_app_category(self, app_name: str, category: str) -> bool:
         """Persist a custom app classification override (`productive|neutral|distracting`)."""
