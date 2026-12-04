@@ -16,6 +16,7 @@ TEXT_PRIMARY = "#ffffff"
 TEXT_MUTED = "#a1a1aa"
 TEXT_DIM = "#52525b"
 GREEN = "#22c55e"
+AMBER = "#facc15"
 RED = "#ef4444"
 INPUT_BG = "#0d0d0d"
 FONT_FAMILY = "Segoe UI"
@@ -362,3 +363,328 @@ class AppRulesDialog(ctk.CTkToplevel):
                 corner_radius=8, font=(FONT_FAMILY, 9, "bold"),
                 command=lambda target=exe: self._quick_add_running(target),
             ).pack(side="right", padx=8, pady=5)
+
+
+class QuickLogDialog(ctk.CTkToplevel):
+    """Log offline study/focus time manually or recover time upon returning from idle."""
+
+    def __init__(
+        self,
+        master,
+        engine,
+        initial_minutes: int = 25,
+        initial_label: str = "Offline Study",
+        idle_context: tuple[int, str] | None = None,
+        on_logged=None,
+    ):
+        super().__init__(master)
+        self.engine = engine
+        self.on_logged = on_logged
+        self.category = "productive"
+
+        self.title("POLARIS — Log Offline Focus")
+        self.geometry("460x410" if idle_context else "460x365")
+        self.resizable(False, False)
+        self.configure(fg_color=BG)
+        self.transient(master)
+        self.grab_set()
+
+        card = ctk.CTkFrame(
+            self, fg_color=CARD, corner_radius=20, border_width=1, border_color=CARD_BORDER
+        )
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+
+        heading = "WELCOME BACK · RECOVER OFFLINE TIME" if idle_context else "LOG OFFLINE FOCUS SESSION"
+        ctk.CTkLabel(
+            card, text=heading, font=(FONT_FAMILY, 10, "bold"),
+            text_color=AMBER if idle_context else TEXT_DIM, anchor="w",
+        ).pack(fill="x", padx=20, pady=(18, 4))
+
+        if idle_context:
+            idle_sec, last_app = idle_context
+            idle_mins = max(1, round(idle_sec / 60))
+            ctk.CTkLabel(
+                card,
+                text=f"You were away from keyboard for ~{idle_mins}m (last active: {last_app}). Were you studying or working offline?",
+                font=(FONT_FAMILY, 11), text_color=TEXT_MUTED, anchor="w", wraplength=390, justify="left",
+            ).pack(fill="x", padx=20, pady=(0, 10))
+            initial_minutes = min(240, max(5, idle_mins))
+
+        ctk.CTkLabel(
+            card, text="ACTIVITY LABEL", font=(FONT_FAMILY, 9, "bold"),
+            text_color=TEXT_DIM, anchor="w",
+        ).pack(fill="x", padx=20, pady=(4, 4))
+
+        self.label_entry = ctk.CTkEntry(
+            card, height=38, fg_color=INPUT_BG, border_color=CARD_BORDER,
+            border_width=1, corner_radius=10, font=(FONT_FAMILY, 12), text_color=TEXT_PRIMARY,
+        )
+        self.label_entry.pack(fill="x", padx=20, pady=(0, 8))
+        self.label_entry.insert(0, initial_label or "Offline Study")
+
+        presets = ctk.CTkFrame(card, fg_color="transparent")
+        presets.pack(fill="x", padx=20, pady=(0, 10))
+        for txt in ("Textbook Study", "Paper Notes", "Problem Solving"):
+            ctk.CTkButton(
+                presets, text=txt, height=24, width=108,
+                fg_color="#18181b", hover_color="#27272a", text_color=TEXT_MUTED,
+                corner_radius=8, font=(FONT_FAMILY, 10),
+                command=lambda v=txt: self._set_label(v),
+            ).pack(side="left", padx=(0, 6))
+
+        dur_cat = ctk.CTkFrame(card, fg_color="transparent")
+        dur_cat.pack(fill="x", padx=20, pady=(2, 10))
+
+        ctk.CTkLabel(
+            dur_cat, text="MINUTES", font=(FONT_FAMILY, 9, "bold"), text_color=TEXT_DIM
+        ).pack(side="left", padx=(0, 8))
+
+        self.mins_entry = ctk.CTkEntry(
+            dur_cat, width=70, height=32, fg_color=INPUT_BG, border_color=CARD_BORDER,
+            border_width=1, corner_radius=10, font=(FONT_FAMILY, 12), text_color=TEXT_PRIMARY,
+        )
+        self.mins_entry.pack(side="left")
+        self.mins_entry.insert(0, str(initial_minutes))
+
+        self.btn_cat_neut = ctk.CTkButton(
+            dur_cat, text="NEUTRAL", height=30, width=80, corner_radius=10,
+            font=(FONT_FAMILY, 9, "bold"),
+            command=lambda: self._set_cat("neutral"),
+        )
+        self.btn_cat_neut.pack(side="right", padx=(6, 0))
+
+        self.btn_cat_prod = ctk.CTkButton(
+            dur_cat, text="PRODUCTIVE", height=30, width=96, corner_radius=10,
+            font=(FONT_FAMILY, 9, "bold"),
+            command=lambda: self._set_cat("productive"),
+        )
+        self.btn_cat_prod.pack(side="right")
+        self._set_cat("productive")
+
+        self.err_lbl = ctk.CTkLabel(card, text="", font=(FONT_FAMILY, 10, "bold"), text_color=RED)
+        self.err_lbl.pack(fill="x", padx=20)
+
+        btn_row = ctk.CTkFrame(card, fg_color="transparent")
+        btn_row.pack(fill="x", padx=20, pady=(6, 16))
+        ctk.CTkButton(
+            btn_row, text="DISCARD" if idle_context else "CANCEL", height=38, width=110,
+            fg_color="#18181b", hover_color="#27272a", text_color=TEXT_MUTED,
+            corner_radius=12, font=(FONT_FAMILY, 10, "bold"), command=self.destroy,
+        ).pack(side="left")
+
+        self.save_btn = ctk.CTkButton(
+            btn_row, text="LOG ACTIVITY", height=38,
+            fg_color=ACCENT, hover_color="#e4e4e7", text_color=BG,
+            corner_radius=12, font=(FONT_FAMILY, 10, "bold"), command=self._submit,
+        )
+        self.save_btn.pack(side="right", fill="x", expand=True, padx=(10, 0))
+
+    def _set_label(self, txt: str):
+        self.label_entry.delete(0, "end")
+        self.label_entry.insert(0, txt)
+
+    def _set_cat(self, cat: str):
+        self.category = cat
+        if cat == "productive":
+            self.btn_cat_prod.configure(fg_color=GREEN, text_color=BG)
+            self.btn_cat_neut.configure(fg_color="#18181b", text_color=TEXT_MUTED)
+        else:
+            self.btn_cat_neut.configure(fg_color="#52525b", text_color=TEXT_PRIMARY)
+            self.btn_cat_prod.configure(fg_color="#18181b", text_color=TEXT_MUTED)
+
+    def _submit(self):
+        raw_mins = self.mins_entry.get().strip()
+        try:
+            mins = int(raw_mins)
+            if mins < 1 or mins > 480:
+                raise ValueError()
+        except ValueError:
+            self.err_lbl.configure(text="Enter minutes between 1 and 480.")
+            return
+
+        label = self.label_entry.get().strip() or "Offline Study"
+        cat = self.category
+        self.save_btn.configure(state="disabled", text="SAVING...")
+
+        def _worker():
+            self.engine.log_offline_activity(label, mins, cat)
+            try:
+                if self.winfo_exists():
+                    self.after(0, self._done)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _done(self):
+        if self.on_logged:
+            self.on_logged()
+        if self.winfo_exists():
+            self.destroy()
+
+
+class TodayInsightsDialog(ctk.CTkToplevel):
+    """Displays cross-device Today activity breakdown fetched from `/productivity/dashboard-stats`."""
+
+    def __init__(self, master, api_client):
+        super().__init__(master)
+        self.client = api_client
+        self.stats_data: dict | None = None
+        self.platform_filter = "all"  # all | desktop | web | mobile
+
+        self.title("POLARIS — Today's Cross-Device Activity")
+        self.geometry("560x620")
+        self.minsize(480, 520)
+        self.configure(fg_color=BG)
+        self.transient(master)
+        self.grab_set()
+
+        hdr = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=0, height=62)
+        hdr.pack(fill="x")
+        hdr.pack_propagate(False)
+
+        self.lbl_total = ctk.CTkLabel(
+            hdr, text="TODAY BREAKDOWN · LOADING...",
+            font=(FONT_FAMILY, 12, "bold"), text_color=TEXT_PRIMARY, anchor="w",
+        )
+        self.lbl_total.pack(side="left", padx=20, pady=18)
+
+        ctk.CTkButton(
+            hdr, text="REFRESH", height=28, width=82,
+            fg_color="#18181b", hover_color="#27272a", text_color=TEXT_MUTED,
+            corner_radius=10, font=(FONT_FAMILY, 9, "bold"),
+            command=self._load_async,
+        ).pack(side="right", padx=16, pady=17)
+
+        self.summary_lbl = ctk.CTkLabel(
+            self, text="", font=(FONT_FAMILY, 11), text_color=TEXT_MUTED, anchor="w",
+        )
+        self.summary_lbl.pack(fill="x", padx=20, pady=(10, 6))
+
+        tabs = ctk.CTkFrame(self, fg_color="transparent")
+        tabs.pack(fill="x", padx=16, pady=(0, 8))
+        self.filter_buttons: dict[str, ctk.CTkButton] = {}
+        for key, label in (("all", "ALL"), ("desktop", "DESKTOP"), ("web", "WEB"), ("mobile", "MOBILE")):
+            b = ctk.CTkButton(
+                tabs, text=label, height=28, width=88, corner_radius=10,
+                font=(FONT_FAMILY, 9, "bold"),
+                command=lambda k=key: self._set_filter(k),
+            )
+            b.pack(side="left", padx=4)
+            self.filter_buttons[key] = b
+
+        self.list_frame = ctk.CTkScrollableFrame(
+            self, fg_color=CARD, corner_radius=16, border_width=1, border_color=CARD_BORDER
+        )
+        self.list_frame.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+
+        self._update_filter_styles()
+        self._load_async()
+
+    def _update_filter_styles(self):
+        for k, b in self.filter_buttons.items():
+            active = k == self.platform_filter
+            b.configure(
+                fg_color=ACCENT if active else "#18181b",
+                text_color=BG if active else TEXT_MUTED,
+            )
+
+    def _set_filter(self, key: str):
+        self.platform_filter = key
+        self._update_filter_styles()
+        self._render()
+
+    def _load_async(self):
+        self.lbl_total.configure(text="TODAY BREAKDOWN · LOADING...")
+
+        def _worker():
+            data = self.client.get_dashboard_stats()
+            try:
+                if self.winfo_exists():
+                    self.after(0, self._on_loaded, data)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_loaded(self, data: dict | None):
+        if not self.winfo_exists():
+            return
+        self.stats_data = data
+        if not data:
+            self.lbl_total.configure(text="TODAY BREAKDOWN · OFFLINE")
+            self.summary_lbl.configure(text="Could not fetch stats from backend.")
+            self._render()
+            return
+
+        total_fmt = data.get("formatted_total_time", "0s")
+        self.lbl_total.configure(text=f"TODAY TOTAL · {total_fmt.upper()}")
+        cs = data.get("category_summary") or {}
+        prod = cs.get("productive", {}).get("formatted_time", "0s")
+        neut = cs.get("neutral", {}).get("formatted_time", "0s")
+        dist = cs.get("distracting", {}).get("formatted_time", "0s")
+        self.summary_lbl.configure(text=f"Productive: {prod}   ·   Neutral: {neut}   ·   Distracting: {dist}")
+        self._render()
+
+    def _render(self):
+        for w in self.list_frame.winfo_children():
+            w.destroy()
+
+        sites = (self.stats_data or {}).get("sites") or []
+        filtered = []
+        for s in sites:
+            dom = str(s.get("domain") or "")
+            if self.platform_filter == "desktop" and not dom.startswith("desktop://"):
+                continue
+            if self.platform_filter == "mobile" and not dom.startswith("mobile://"):
+                continue
+            if self.platform_filter == "web" and (dom.startswith("desktop://") or dom.startswith("mobile://")):
+                continue
+            filtered.append(s)
+
+        if not filtered:
+            ctk.CTkLabel(
+                self.list_frame, text="No recorded activity in this filter today.",
+                font=(FONT_FAMILY, 11), text_color=TEXT_DIM,
+            ).pack(pady=28)
+            return
+
+        cat_clr = {"productive": GREEN, "distracting": RED, "neutral": TEXT_MUTED}
+        for s in filtered[:50]:
+            dom = str(s.get("domain") or "")
+            if dom.startswith("desktop://"):
+                label = dom[len("desktop://"):]
+                tag = "PC"
+            elif dom.startswith("mobile://"):
+                label = dom[len("mobile://"):]
+                tag = "PHONE"
+            else:
+                label = dom
+                tag = "WEB"
+
+            cat = s.get("category") or "neutral"
+            fmt = s.get("formatted_time") or f"{s.get('total_seconds', 0)}s"
+            pct = s.get("percentage", 0)
+
+            row = ctk.CTkFrame(self.list_frame, fg_color="#161618", corner_radius=12)
+            row.pack(fill="x", padx=6, pady=3)
+
+            ctk.CTkLabel(
+                row, text=tag, width=48, font=(FONT_FAMILY, 8, "bold"),
+                text_color=TEXT_DIM, fg_color="#222226", corner_radius=6,
+            ).pack(side="left", padx=(10, 8), pady=8)
+
+            ctk.CTkLabel(
+                row, text=label[:42], font=(FONT_FAMILY, 11),
+                text_color=TEXT_PRIMARY, anchor="w",
+            ).pack(side="left", fill="x", expand=True)
+
+            ctk.CTkLabel(
+                row, text=cat.upper(), font=(FONT_FAMILY, 8, "bold"),
+                text_color=cat_clr.get(cat, TEXT_MUTED),
+            ).pack(side="right", padx=(8, 12))
+
+            ctk.CTkLabel(
+                row, text=f"{fmt} ({pct}%)", font=(FONT_FAMILY, 10, "bold"),
+                text_color=TEXT_MUTED,
+            ).pack(side="right", padx=4)

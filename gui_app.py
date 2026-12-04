@@ -8,6 +8,7 @@ import ctypes
 import os
 import sys
 import threading
+from tkinter import messagebox
 import webbrowser
 import winreg
 import customtkinter as ctk
@@ -19,7 +20,7 @@ from block_overlay import set_app_root
 from blocker import AppBlocker
 from command_dock import CommandDock
 from config import APP_VERSION, load_settings
-from dialogs import AppRulesDialog, ServerConfigDialog
+from dialogs import AppRulesDialog, QuickLogDialog, ServerConfigDialog, TodayInsightsDialog
 from main import TrackingEngine
 from tray import SystemTray
 from ws_client import PolarisWSClient
@@ -115,6 +116,7 @@ class LifeOSApp(ctk.CTk):
             client=self.client,
             blocker=self.blocker,
             on_flush=self._schedule_today_refresh,
+            on_idle_return=self._on_idle_return,
         )
         self.ws_client = PolarisWSClient(
             api_client=self.client,
@@ -136,6 +138,7 @@ class LifeOSApp(ctk.CTk):
         self._current_frame = None
         self.today_summary: dict | None = None
         self.streak_info: dict | None = None
+        self._idle_dialog: QuickLogDialog | None = None
 
         set_app_root(self)
         self.command_dock = CommandDock(self, self._handle_dock_command)
@@ -180,14 +183,34 @@ class LifeOSApp(ctk.CTk):
         if not self.client.is_authenticated:
             self._show_window()
             return
-        mins = max(1, int(duration_minutes))
+        mins = max(1, min(int(duration_minutes), 180))
         self.blocker.start_focus_timer(mins)
         self._sync_dashboard_switches()
 
         def _sync():
+            self.blocker.sweep_visible_windows()
             self.client.start_focus_session(mins, f"{mins} min")
 
         threading.Thread(target=_sync, daemon=True).start()
+
+    def _on_idle_return(self, idle_seconds: int, last_app: str):
+        def _open_recovery():
+            if not self.winfo_exists():
+                return
+            if self._idle_dialog is not None:
+                try:
+                    if self._idle_dialog.winfo_exists():
+                        return
+                except Exception:
+                    pass
+            self._idle_dialog = QuickLogDialog(
+                self,
+                self.engine,
+                idle_context=(idle_seconds, last_app),
+                on_logged=self._schedule_today_refresh,
+            )
+
+        self._safe_after(_open_recovery)
 
     def stop_focus(self):
         self.blocker.stop_focus_timer()
@@ -658,35 +681,59 @@ class DashboardScreen(ctk.CTkFrame):
             command=self._toggle_focus, progress_color=GREEN, width=48,
         ).pack(side="right")
 
-        # Duration presets
+        # Duration presets + custom minutes input
         dur_row = ctk.CTkFrame(focus_card, fg_color="transparent")
         dur_row.pack(fill="x", padx=24, pady=(4, 8))
         ctk.CTkLabel(
             dur_row, text="DURATION", font=(FONT_FAMILY, 8, "bold"), text_color=TEXT_DIM
-        ).pack(side="left", padx=(0, 10))
+        ).pack(side="left", padx=(0, 8))
         self.dur_buttons: dict[int, ctk.CTkButton] = {}
         for mins in (25, 50, 90):
             b = ctk.CTkButton(
-                dur_row, text=f"{mins}m", height=26, width=48, corner_radius=10,
+                dur_row, text=f"{mins}m", height=26, width=44, corner_radius=10,
                 font=(FONT_FAMILY, 10, "bold"),
                 command=lambda m=mins: self._select_duration(m),
             )
-            b.pack(side="left", padx=3)
+            b.pack(side="left", padx=2)
             self.dur_buttons[mins] = b
 
+        self.custom_dur_entry = ctk.CTkEntry(
+            dur_row, placeholder_text="min", width=46, height=26,
+            fg_color=INPUT_BG, border_color=INPUT_BORDER, border_width=1,
+            corner_radius=8, font=(FONT_FAMILY, 10), text_color=TEXT_PRIMARY,
+        )
+        self.custom_dur_entry.pack(side="left", padx=(6, 4))
+        self.custom_dur_entry.bind("<Return>", lambda e: self._apply_custom_duration())
+        ctk.CTkButton(
+            dur_row, text="SET", height=26, width=42, corner_radius=8,
+            fg_color="#18181b", hover_color="#27272a", text_color=TEXT_MUTED,
+            font=(FONT_FAMILY, 9, "bold"), command=self._apply_custom_duration,
+        ).pack(side="left")
+
+        self.break_bar = ctk.CTkFrame(focus_card, fg_color="#18181b", corner_radius=10)
+        self.lbl_break = ctk.CTkLabel(
+            self.break_bar, text="", font=(FONT_FAMILY, 10, "bold"), text_color=AMBER
+        )
+        self.lbl_break.pack(side="left", padx=12, pady=5)
+        ctk.CTkButton(
+            self.break_bar, text="DISMISS", height=22, width=64, corner_radius=8,
+            fg_color="#27272a", hover_color="#3f3f46", text_color=TEXT_MUTED,
+            font=(FONT_FAMILY, 8, "bold"), command=self.app.blocker.dismiss_break,
+        ).pack(side="right", padx=8, pady=4)
+
         # Mode & Enforcement toggles
-        opt_row = ctk.CTkFrame(focus_card, fg_color="transparent")
-        opt_row.pack(fill="x", padx=24, pady=(2, 8))
+        self.opt_row = ctk.CTkFrame(focus_card, fg_color="transparent")
+        self.opt_row.pack(fill="x", padx=24, pady=(2, 8))
 
         self.btn_shield_mode = ctk.CTkButton(
-            opt_row, text="", height=28, corner_radius=10, font=(FONT_FAMILY, 9, "bold"),
+            self.opt_row, text="", height=28, corner_radius=10, font=(FONT_FAMILY, 9, "bold"),
             fg_color="#18181b", hover_color="#27272a", text_color=TEXT_PRIMARY,
             command=self._toggle_shield_mode,
         )
         self.btn_shield_mode.pack(side="left", fill="x", expand=True, padx=(0, 6))
 
         self.btn_enforce_mode = ctk.CTkButton(
-            opt_row, text="", height=28, corner_radius=10, font=(FONT_FAMILY, 9, "bold"),
+            self.opt_row, text="", height=28, corner_radius=10, font=(FONT_FAMILY, 9, "bold"),
             fg_color="#18181b", hover_color="#27272a", text_color=TEXT_PRIMARY,
             command=self._toggle_enforcement_mode,
         )
@@ -741,10 +788,24 @@ class DashboardScreen(ctk.CTkFrame):
         ).pack(side="right")
 
         # ── Cross-Device Today Summary ───
+        today_hdr = ctk.CTkFrame(content, fg_color="transparent")
+        today_hdr.pack(fill="x", padx=24, pady=(8, 6))
         ctk.CTkLabel(
-            content, text="TODAY ACROSS ALL DEVICES",
+            today_hdr, text="TODAY ACROSS ALL DEVICES",
             font=(FONT_FAMILY, 8, "bold"), text_color=TEXT_DIM, anchor="w",
-        ).pack(fill="x", padx=24, pady=(8, 6))
+        ).pack(side="left")
+        ctk.CTkButton(
+            today_hdr, text="TODAY DETAILS", height=24, width=100,
+            fg_color="#18181b", hover_color="#27272a", text_color=TEXT_PRIMARY,
+            corner_radius=8, font=(FONT_FAMILY, 9, "bold"),
+            command=self._open_insights_dialog,
+        ).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(
+            today_hdr, text="+ LOG OFFLINE", height=24, width=96,
+            fg_color="#18181b", hover_color="#27272a", text_color=GREEN,
+            corner_radius=8, font=(FONT_FAMILY, 9, "bold"),
+            command=self._open_quick_log_dialog,
+        ).pack(side="right")
 
         today_grid = ctk.CTkFrame(content, fg_color="transparent")
         today_grid.pack(fill="x", padx=20)
@@ -789,7 +850,7 @@ class DashboardScreen(ctk.CTkFrame):
         ).pack(side="right")
 
         win_row = ctk.CTkFrame(prefs_card, fg_color="transparent")
-        win_row.pack(fill="x", padx=20, pady=(4, 8))
+        win_row.pack(fill="x", padx=20, pady=(4, 6))
         ctk.CTkLabel(
             win_row, text="Launch on Windows Startup",
             font=(FONT_FAMILY, 11), text_color=TEXT_MUTED, anchor="w",
@@ -798,6 +859,20 @@ class DashboardScreen(ctk.CTkFrame):
         ctk.CTkSwitch(
             win_row, text="", variable=self.startup_var, onvalue="on", offvalue="off",
             command=self._toggle_startup, progress_color=GREEN, width=44,
+        ).pack(side="right")
+
+        idle_row = ctk.CTkFrame(prefs_card, fg_color="transparent")
+        idle_row.pack(fill="x", padx=20, pady=(4, 8))
+        ctk.CTkLabel(
+            idle_row, text="Idle Return Recovery Prompt",
+            font=(FONT_FAMILY, 11), text_color=TEXT_MUTED, anchor="w",
+        ).pack(side="left")
+        self.idle_prompt_var = ctk.StringVar(
+            value="on" if self.app.engine.idle_recovery_prompt else "off"
+        )
+        ctk.CTkSwitch(
+            idle_row, text="", variable=self.idle_prompt_var, onvalue="on", offvalue="off",
+            command=self._toggle_idle_prompt, progress_color=GREEN, width=44,
         ).pack(side="right")
 
         srv_row = ctk.CTkFrame(prefs_card, fg_color="transparent")
@@ -887,6 +962,17 @@ class DashboardScreen(ctk.CTkFrame):
             self.app.start_focus(mins)
         self.sync_control_states()
 
+    def _apply_custom_duration(self):
+        raw = self.custom_dur_entry.get().strip()
+        if not raw:
+            return
+        try:
+            mins = max(1, min(int(raw), 180))
+        except ValueError:
+            return
+        self.custom_dur_entry.delete(0, "end")
+        self._select_duration(mins)
+
     def _toggle_shield_mode(self):
         next_mode = "allowlist" if self.app.blocker.focus_shield_mode == "blocklist" else "blocklist"
         self.app.blocker.focus_shield_mode = next_mode
@@ -910,6 +996,15 @@ class DashboardScreen(ctk.CTkFrame):
         if self.focus_var.get() == "on":
             self.app.start_focus(self.selected_duration)
         else:
+            rem = self.app.blocker.focus_remaining_seconds
+            if rem > 0:
+                rm, rs = divmod(rem, 60)
+                if not messagebox.askyesno(
+                    "Stop Focus Early?",
+                    f"{rm}m {rs:02d}s remaining on your Focus Shield. Stop early?",
+                ):
+                    self.focus_var.set("on")
+                    return
             self.app.stop_focus()
 
     def _toggle_distraction_blocker(self):
@@ -917,6 +1012,15 @@ class DashboardScreen(ctk.CTkFrame):
 
     def _toggle_redact(self):
         self.app.engine.redact_titles = (self.redact_var.get() == "on")
+
+    def _toggle_idle_prompt(self):
+        self.app.engine.idle_recovery_prompt = (self.idle_prompt_var.get() == "on")
+
+    def _open_quick_log_dialog(self):
+        QuickLogDialog(self.app, self.app.engine, on_logged=self.app._schedule_today_refresh)
+
+    def _open_insights_dialog(self):
+        TodayInsightsDialog(self.app, self.app.client)
 
     def _toggle_startup(self):
         ok = _set_startup_enabled(self.startup_var.get() == "on")
@@ -987,8 +1091,10 @@ class DashboardScreen(ctk.CTkFrame):
             text_color=BG if cat != "neutral" else TEXT_PRIMARY,
         )
 
-        # Live Focus countdown & tray tooltip
+        # Live Focus countdown, break banner & tray tooltip
         if self.app.blocker.focus_mode:
+            if self.break_bar.winfo_ismapped():
+                self.break_bar.pack_forget()
             rem = self.app.blocker.focus_remaining_seconds
             fm, fs = divmod(rem, 60)
             fh, fm = divmod(fm, 60)
@@ -997,6 +1103,14 @@ class DashboardScreen(ctk.CTkFrame):
             self.app.tray.update_tooltip(f"POLARIS — Focus {cd_txt}" if rem > 0 else "POLARIS — Focus Active")
         else:
             self.lbl_focus_countdown.configure(text="")
+            b_rem = self.app.blocker.break_remaining_seconds
+            if b_rem > 0:
+                bm, bs = divmod(b_rem, 60)
+                self.lbl_break.configure(text=f"BREAK TIMER: {bm:02d}:{bs:02d} left")
+                if not self.break_bar.winfo_ismapped():
+                    self.break_bar.pack(fill="x", padx=24, pady=(0, 8), before=self.opt_row)
+            elif self.break_bar.winfo_ismapped():
+                self.break_bar.pack_forget()
             self.app.tray.update_tooltip("POLARIS — Paused" if s["is_paused"] else "POLARIS — Active")
 
         self.stat_prod.configure(text=f"{s['total_productive'] // 60}m")
