@@ -3,8 +3,11 @@ LifeOS Desktop Tracker — Configuration
 All tunable parameters and persisted user settings live here.
 """
 
+import hashlib
+import hmac
 import json
 import os
+import secrets
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -60,6 +63,36 @@ def save_settings(updates: dict) -> dict:
     except Exception:
         pass
     return current
+
+
+def has_pin() -> bool:
+    """Return True if a parental/self-lock PIN hash is configured."""
+    cfg = load_settings()
+    return bool(cfg.get("pin_hash") and cfg.get("pin_salt"))
+
+
+def set_pin(pin: str | None) -> None:
+    """Persist a salted PBKDF2 hash for [pin], or clear PIN protection when None."""
+    if not pin:
+        save_settings({"pin_salt": "", "pin_hash": ""})
+        return
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), bytes.fromhex(salt), 100_000).hex()
+    save_settings({"pin_salt": salt, "pin_hash": digest})
+
+
+def verify_pin(pin: str) -> bool:
+    """Constant-time verification of candidate PIN against saved hash."""
+    cfg = load_settings()
+    salt = cfg.get("pin_salt") or ""
+    expected = cfg.get("pin_hash") or ""
+    if not salt or not expected:
+        return True
+    try:
+        actual = hashlib.pbkdf2_hmac("sha256", (pin or "").encode("utf-8"), bytes.fromhex(salt), 100_000).hex()
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
 
 
 _saved_settings = load_settings()

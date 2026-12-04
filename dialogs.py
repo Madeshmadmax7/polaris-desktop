@@ -6,6 +6,7 @@ Server Endpoint Configuration & Blocked/Allowed Application Rules Manager.
 import threading
 import tkinter as tk
 import customtkinter as ctk
+from config import has_pin, set_pin, verify_pin
 
 BG = "#000000"
 PANEL = "#0a0a0a"
@@ -163,13 +164,19 @@ class AppRulesDialog(ctk.CTkToplevel):
         self.btn_tab_blocked.pack(side="left", padx=(16, 8), pady=11)
 
         self.btn_tab_allowed = ctk.CTkButton(
-            tab_bar, text="FOCUS ALLOWLIST", height=34, corner_radius=12,
+            tab_bar, text="ALLOWLIST", height=34, corner_radius=12,
             font=(FONT_FAMILY, 10, "bold"), command=lambda: self._switch_tab("allowed"),
         )
         self.btn_tab_allowed.pack(side="left", padx=4, pady=11)
 
+        self.btn_tab_budgets = ctk.CTkButton(
+            tab_bar, text="DAILY BUDGETS", height=34, corner_radius=12,
+            font=(FONT_FAMILY, 10, "bold"), command=lambda: self._switch_tab("budgets"),
+        )
+        self.btn_tab_budgets.pack(side="left", padx=4, pady=11)
+
         self.btn_reset_allowed = ctk.CTkButton(
-            tab_bar, text="RESET ESSENTIALS", height=30, width=120,
+            tab_bar, text="RESET", height=30, width=70,
             fg_color="#18181b", hover_color="#27272a", text_color=TEXT_MUTED,
             corner_radius=10, font=(FONT_FAMILY, 9, "bold"),
             command=self._reset_essentials,
@@ -187,6 +194,13 @@ class AppRulesDialog(ctk.CTkToplevel):
         )
         self.entry_exe.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.entry_exe.bind("<Return>", lambda e: self._add_manual())
+
+        self.entry_budget_min = ctk.CTkEntry(
+            add_row, placeholder_text="min", width=56, height=36,
+            fg_color=INPUT_BG, border_color=CARD_BORDER, border_width=1,
+            corner_radius=12, font=(FONT_FAMILY, 11), text_color=TEXT_PRIMARY,
+        )
+        self.entry_budget_min.insert(0, "30")
 
         self.btn_add = ctk.CTkButton(
             add_row, text="+ ADD", height=36, width=82,
@@ -234,19 +248,43 @@ class AppRulesDialog(ctk.CTkToplevel):
 
     def _switch_tab(self, tab: str):
         self.tab = tab
-        if tab == "blocked":
-            self.btn_tab_blocked.configure(fg_color=ACCENT, text_color=BG)
-            self.btn_tab_allowed.configure(fg_color="#18181b", text_color=TEXT_MUTED)
-            self.btn_reset_allowed.pack_forget()
-            self.lbl_rules_header.configure(text="BLOCKED APPLICATIONS")
+        self.btn_tab_blocked.configure(
+            fg_color=ACCENT if tab == "blocked" else "#18181b",
+            text_color=BG if tab == "blocked" else TEXT_MUTED,
+        )
+        self.btn_tab_allowed.configure(
+            fg_color=ACCENT if tab == "allowed" else "#18181b",
+            text_color=BG if tab == "allowed" else TEXT_MUTED,
+        )
+        self.btn_tab_budgets.configure(
+            fg_color=ACCENT if tab == "budgets" else "#18181b",
+            text_color=BG if tab == "budgets" else TEXT_MUTED,
+        )
+
+        if tab == "allowed":
+            self.btn_reset_allowed.pack(side="right", padx=12, pady=13)
         else:
-            self.btn_tab_allowed.configure(fg_color=ACCENT, text_color=BG)
-            self.btn_tab_blocked.configure(fg_color="#18181b", text_color=TEXT_MUTED)
-            self.btn_reset_allowed.pack(side="right", padx=16, pady=13)
-            self.lbl_rules_header.configure(text="ALLOWED IN STRICT ALLOWLIST FOCUS MODE")
+            self.btn_reset_allowed.pack_forget()
+
+        if tab == "budgets":
+            self.entry_budget_min.pack(side="left", padx=(0, 8))
+            self.lbl_rules_header.configure(text="PER-APP DAILY LIMITS (MIN/DAY · BLOCKS AT 100%)")
+        else:
+            self.entry_budget_min.pack_forget()
+            self.lbl_rules_header.configure(
+                text="BLOCKED APPLICATIONS"
+                if tab == "blocked"
+                else "ALLOWED IN STRICT ALLOWLIST FOCUS MODE"
+            )
 
         self._render_rules()
         self._refresh_running()
+
+    def _get_budget_minutes(self) -> int:
+        try:
+            return max(1, min(int(self.entry_budget_min.get().strip()), 720))
+        except Exception:
+            return 30
 
     def _add_manual(self):
         val = self.entry_exe.get().strip()
@@ -254,8 +292,10 @@ class AppRulesDialog(ctk.CTkToplevel):
             return
         if self.tab == "blocked":
             self.blocker.add_blocked_app(val)
-        else:
+        elif self.tab == "allowed":
             self.blocker.add_allowed_app(val)
+        else:
+            self.blocker.set_daily_budget(val, self._get_budget_minutes())
         self.entry_exe.delete(0, "end")
         self._notify_and_render()
 
@@ -266,15 +306,19 @@ class AppRulesDialog(ctk.CTkToplevel):
     def _remove_rule(self, exe: str):
         if self.tab == "blocked":
             self.blocker.remove_blocked_app(exe)
-        else:
+        elif self.tab == "allowed":
             self.blocker.remove_allowed_app(exe)
+        else:
+            self.blocker.remove_daily_budget(exe)
         self._notify_and_render()
 
     def _quick_add_running(self, exe: str):
         if self.tab == "blocked":
             self.blocker.add_blocked_app(exe)
-        else:
+        elif self.tab == "allowed":
             self.blocker.add_allowed_app(exe)
+        else:
+            self.blocker.set_daily_budget(exe, self._get_budget_minutes())
         self._notify_and_render()
 
     def _notify_and_render(self):
@@ -286,6 +330,36 @@ class AppRulesDialog(ctk.CTkToplevel):
     def _render_rules(self):
         for w in self.rules_frame.winfo_children():
             w.destroy()
+
+        if self.tab == "budgets":
+            budgets = self.blocker.get_daily_budgets()
+            if not budgets:
+                ctk.CTkLabel(
+                    self.rules_frame,
+                    text="No daily budgets configured. Set minutes & add an app above or below.",
+                    font=(FONT_FAMILY, 11), text_color=TEXT_DIM,
+                ).pack(pady=20)
+                return
+            for exe, info in budgets.items():
+                used_min = info["used_seconds"] // 60
+                limit_min = info["limit_minutes"]
+                pct = info["pct"]
+                row = ctk.CTkFrame(self.rules_frame, fg_color="#18181b", corner_radius=10)
+                row.pack(fill="x", padx=6, pady=3)
+                ctk.CTkLabel(
+                    row,
+                    text=f"{exe}   —   {used_min}m / {limit_min}m ({pct}%)",
+                    font=(FONT_FAMILY, 11),
+                    text_color=RED if pct >= 100 else (AMBER if pct >= 80 else TEXT_PRIMARY),
+                    anchor="w",
+                ).pack(side="left", padx=12, pady=7)
+                ctk.CTkButton(
+                    row, text="REMOVE", height=24, width=68,
+                    fg_color="#27272a", hover_color=RED, text_color=TEXT_PRIMARY,
+                    corner_radius=8, font=(FONT_FAMILY, 9, "bold"),
+                    command=lambda target=exe: self._remove_rule(target),
+                ).pack(side="right", padx=8, pady=5)
+            return
 
         if self.tab == "blocked":
             local_set = set(self.blocker.get_local_blocked_list())
@@ -325,11 +399,13 @@ class AppRulesDialog(ctk.CTkToplevel):
         for w in self.running_frame.winfo_children():
             w.destroy()
 
-        active_set = (
-            set(self.blocker.get_blocked_list())
-            if self.tab == "blocked"
-            else set(self.blocker.get_allowed_list())
-        )
+        if self.tab == "blocked":
+            active_set = set(self.blocker.get_blocked_list())
+        elif self.tab == "allowed":
+            active_set = set(self.blocker.get_allowed_list())
+        else:
+            active_set = set(self.blocker.get_daily_budgets().keys())
+
         running = self.blocker.list_running_apps()
         if not running:
             ctk.CTkLabel(
@@ -352,14 +428,27 @@ class AppRulesDialog(ctk.CTkToplevel):
                 text_color=TEXT_MUTED if already else TEXT_PRIMARY, anchor="w",
             ).pack(side="left", padx=12, pady=7)
 
+            if self.tab == "budgets":
+                btn_lbl = "SET" if already else f"+ {self._get_budget_minutes()}m"
+                btn_fg = "#27272a" if already else AMBER
+                btn_txt_clr = TEXT_DIM if already else BG
+            elif self.tab == "blocked":
+                btn_lbl = "ADDED" if already else "+ BLOCK"
+                btn_fg = "#27272a" if already else RED
+                btn_txt_clr = TEXT_DIM if already else TEXT_PRIMARY
+            else:
+                btn_lbl = "ADDED" if already else "+ ALLOW"
+                btn_fg = "#27272a" if already else GREEN
+                btn_txt_clr = TEXT_DIM if already else BG
+
             ctk.CTkButton(
                 row,
-                text="ADDED" if already else ("+ BLOCK" if self.tab == "blocked" else "+ ALLOW"),
+                text=btn_lbl,
                 height=24, width=74,
                 state="disabled" if already else "normal",
-                fg_color="#27272a" if already else (RED if self.tab == "blocked" else GREEN),
+                fg_color=btn_fg,
                 hover_color="#dc2626" if self.tab == "blocked" else "#16a34a",
-                text_color=TEXT_DIM if already else (TEXT_PRIMARY if self.tab == "blocked" else BG),
+                text_color=btn_txt_clr,
                 corner_radius=8, font=(FONT_FAMILY, 9, "bold"),
                 command=lambda target=exe: self._quick_add_running(target),
             ).pack(side="right", padx=8, pady=5)
@@ -688,3 +777,138 @@ class TodayInsightsDialog(ctk.CTkToplevel):
                 row, text=f"{fmt} ({pct}%)", font=(FONT_FAMILY, 10, "bold"),
                 text_color=TEXT_MUTED,
             ).pack(side="right", padx=4)
+
+
+class PinDialog(ctk.CTkToplevel):
+    """PIN prompt to verify, enable, change, or disable Parental / Self-Lock protection."""
+
+    def __init__(self, master, mode: str = "verify", action_label: str = "", on_changed=None):
+        super().__init__(master)
+        self.mode = mode
+        self.on_changed = on_changed
+        self.verified = False
+
+        self.title("POLARIS — PIN Protection")
+        self.geometry("390x320" if mode == "set" and has_pin() else "390x265")
+        self.resizable(False, False)
+        self.configure(fg_color=BG)
+        self.transient(master)
+        self.grab_set()
+
+        card = ctk.CTkFrame(
+            self, fg_color=CARD, corner_radius=20, border_width=1, border_color=CARD_BORDER
+        )
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+
+        if mode == "verify":
+            ctk.CTkLabel(
+                card, text="PIN REQUIRED", font=(FONT_FAMILY, 10, "bold"),
+                text_color=AMBER, anchor="w",
+            ).pack(fill="x", padx=20, pady=(18, 4))
+            ctk.CTkLabel(
+                card,
+                text=f"Enter your PIN to {action_label or 'continue'}.",
+                font=(FONT_FAMILY, 11), text_color=TEXT_MUTED, anchor="w", wraplength=320,
+            ).pack(fill="x", padx=20, pady=(0, 10))
+            self.pin_entry = ctk.CTkEntry(
+                card, placeholder_text="Enter PIN", show="*", height=38,
+                fg_color=INPUT_BG, border_color=CARD_BORDER, border_width=1,
+                corner_radius=10, font=(FONT_FAMILY, 13), text_color=TEXT_PRIMARY,
+            )
+            self.pin_entry.pack(fill="x", padx=20, pady=(0, 8))
+            self.pin_entry.bind("<Return>", lambda e: self._submit_verify())
+            self.pin_entry.focus()
+
+            self.err_lbl = ctk.CTkLabel(card, text="", font=(FONT_FAMILY, 10, "bold"), text_color=RED)
+            self.err_lbl.pack(fill="x", padx=20)
+
+            row = ctk.CTkFrame(card, fg_color="transparent")
+            row.pack(fill="x", padx=20, pady=(8, 16))
+            ctk.CTkButton(
+                row, text="CANCEL", height=36, width=100,
+                fg_color="#18181b", hover_color="#27272a", text_color=TEXT_MUTED,
+                corner_radius=10, font=(FONT_FAMILY, 10, "bold"), command=self.destroy,
+            ).pack(side="left")
+            ctk.CTkButton(
+                row, text="UNLOCK", height=36,
+                fg_color=ACCENT, hover_color="#e4e4e7", text_color=BG,
+                corner_radius=10, font=(FONT_FAMILY, 10, "bold"), command=self._submit_verify,
+            ).pack(side="right", fill="x", expand=True, padx=(10, 0))
+        else:
+            existing = has_pin()
+            ctk.CTkLabel(
+                card, text="MANAGE PARENTAL / SELF-LOCK PIN",
+                font=(FONT_FAMILY, 10, "bold"), text_color=TEXT_DIM, anchor="w",
+            ).pack(fill="x", padx=20, pady=(16, 8))
+
+            self.cur_entry = None
+            if existing:
+                self.cur_entry = ctk.CTkEntry(
+                    card, placeholder_text="Current PIN", show="*", height=36,
+                    fg_color=INPUT_BG, border_color=CARD_BORDER, border_width=1,
+                    corner_radius=10, font=(FONT_FAMILY, 12), text_color=TEXT_PRIMARY,
+                )
+                self.cur_entry.pack(fill="x", padx=20, pady=(0, 8))
+
+            self.new_entry = ctk.CTkEntry(
+                card, placeholder_text="New PIN (4-8 digits)", show="*", height=36,
+                fg_color=INPUT_BG, border_color=CARD_BORDER, border_width=1,
+                corner_radius=10, font=(FONT_FAMILY, 12), text_color=TEXT_PRIMARY,
+            )
+            self.new_entry.pack(fill="x", padx=20, pady=(0, 8))
+
+            self.err_lbl = ctk.CTkLabel(card, text="", font=(FONT_FAMILY, 10, "bold"), text_color=RED)
+            self.err_lbl.pack(fill="x", padx=20)
+
+            row = ctk.CTkFrame(card, fg_color="transparent")
+            row.pack(fill="x", padx=20, pady=(8, 16))
+            if existing:
+                ctk.CTkButton(
+                    row, text="DISABLE PIN", height=36, width=106,
+                    fg_color="#27272a", hover_color=RED, text_color=TEXT_PRIMARY,
+                    corner_radius=10, font=(FONT_FAMILY, 9, "bold"), command=self._disable_pin,
+                ).pack(side="left")
+            ctk.CTkButton(
+                row, text="SAVE PIN", height=36,
+                fg_color=ACCENT, hover_color="#e4e4e7", text_color=BG,
+                corner_radius=10, font=(FONT_FAMILY, 10, "bold"), command=self._save_new_pin,
+            ).pack(side="right", fill="x", expand=True, padx=(10 if existing else 0, 0))
+
+    def _submit_verify(self):
+        if verify_pin(self.pin_entry.get().strip()):
+            self.verified = True
+            self.destroy()
+        else:
+            self.err_lbl.configure(text="Incorrect PIN.")
+            self.pin_entry.delete(0, "end")
+
+    def _save_new_pin(self):
+        if self.cur_entry is not None and not verify_pin(self.cur_entry.get().strip()):
+            self.err_lbl.configure(text="Current PIN is incorrect.")
+            return
+        new_pin = self.new_entry.get().strip()
+        if len(new_pin) < 4:
+            self.err_lbl.configure(text="PIN must be at least 4 characters.")
+            return
+        set_pin(new_pin)
+        if self.on_changed:
+            self.on_changed()
+        self.destroy()
+
+    def _disable_pin(self):
+        if self.cur_entry is not None and not verify_pin(self.cur_entry.get().strip()):
+            self.err_lbl.configure(text="Enter current PIN first to disable.")
+            return
+        set_pin(None)
+        if self.on_changed:
+            self.on_changed()
+        self.destroy()
+
+
+def ask_pin(master, action_label: str) -> bool:
+    """Blockingly prompt for PIN if configured; returns True when allowed."""
+    if not has_pin():
+        return True
+    dlg = PinDialog(master, mode="verify", action_label=action_label)
+    master.wait_window(dlg)
+    return bool(dlg.verified)

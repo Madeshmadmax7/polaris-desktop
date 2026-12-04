@@ -564,6 +564,9 @@ class TrackingEngine:
                     if self._current_exe == snap.exe and self._current_category:
                         current_session.category = self._current_category
 
+                if self._blocker:
+                    self._blocker.record_app_usage(snap.exe, snap.application, elapsed_seconds)
+
             # Flush to backend on consistent ~30s wall-clock intervals regardless of Focus poll rate
             if (now_mono - last_flush_mono) >= flush_interval_seconds:
                 last_flush_mono = now_mono
@@ -582,6 +585,8 @@ class TrackingEngine:
 
                 completed_sessions.clear()
                 self._flush_with_queue(flush_list)
+                if self._blocker:
+                    self._blocker.flush_usage_stats()
 
             time.sleep(loop_sleep)
 
@@ -599,6 +604,9 @@ class TrackingEngine:
         if completed_sessions or self._pending_batches:
             logger.info("Flushing %d sessions (+%d queued) before exit...", len(completed_sessions), len(self._pending_batches))
             self._flush_with_queue(completed_sessions)
+
+        if self._blocker:
+            self._blocker.flush_usage_stats()
 
         logger.info("Desktop Tracker stopped cleanly.")
 

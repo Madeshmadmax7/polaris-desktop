@@ -15,6 +15,7 @@ import logging
 import os
 import threading
 import time
+from datetime import date
 from typing import Callable, Optional
 
 import psutil
@@ -129,6 +130,11 @@ class AppBlocker:
         self._local_blocked_apps: set[str] = set()
         self._remote_blocked_apps: set[str] = set()
         self._allowed_apps: set[str] = set(DEFAULT_ESSENTIAL_ALLOWLIST)
+        self._daily_budgets: dict[str, int] = {}         # exe -> max minutes/day
+        self._daily_usage_date: str = date.today().isoformat()
+        self._daily_usage_seconds: dict[str, int] = {}   # exe -> seconds used today
+        self._warned_budget_today: set[str] = set()
+        self._usage_dirty: bool = False
 
         self._focus_mode: bool = False
         self._focus_end_ts: Optional[float] = None
@@ -171,6 +177,20 @@ class AppBlocker:
                 self._distraction_blocker_enabled = data["distraction_blocker_enabled"]
             if isinstance(data.get("strict_lock"), bool):
                 self._strict_lock = data["strict_lock"]
+            if isinstance(data.get("daily_budgets"), dict):
+                self._daily_budgets = {
+                    self._norm_exe(k): max(1, int(v))
+                    for k, v in data["daily_budgets"].items()
+                    if k and int(v) > 0
+                }
+            today_str = date.today().isoformat()
+            if data.get("daily_usage_date") == today_str and isinstance(data.get("daily_usage_seconds"), dict):
+                self._daily_usage_date = today_str
+                self._daily_usage_seconds = {
+                    self._norm_exe(k): max(0, int(v))
+                    for k, v in data["daily_usage_seconds"].items()
+                    if k
+                }
             if isinstance(data.get("focus_duration_minutes"), int) and data["focus_duration_minutes"] > 0:
                 self._focus_duration_minutes = data["focus_duration_minutes"]
             saved_end = data.get("focus_end_ts")
@@ -192,9 +212,13 @@ class AppBlocker:
                     "enforcement_mode": self._enforcement_mode,
                     "distraction_blocker_enabled": self._distraction_blocker_enabled,
                     "strict_lock": self._strict_lock,
+                    "daily_budgets": self._daily_budgets,
+                    "daily_usage_date": self._daily_usage_date,
+                    "daily_usage_seconds": self._daily_usage_seconds,
                     "focus_duration_minutes": self._focus_duration_minutes,
                     "focus_end_ts": self._focus_end_ts if self._focus_mode else None,
                 }, f, indent=2)
+            self._usage_dirty = False
         except Exception as e:
             logger.debug("Could not save blocker rules: %s", e)
 
@@ -396,6 +420,69 @@ class AppBlocker:
         self._allowed_apps = set(DEFAULT_ESSENTIAL_ALLOWLIST)
         self._save_rules()
 
+    # ── Per-App Daily Budgets ────────────────────────────────
+
+    def _rollover_daily_usage_if_needed(self):
+        today_str = date.today().isoformat()
+        if self._daily_usage_date != today_str:
+            self._daily_usage_date = today_str
+            self._daily_usage_seconds = {}
+            self._warned_budget_today = set()
+            self._usage_dirty = True
+
+    def set_daily_budget(self, exe_name: str, minutes: int):
+        name = self._norm_exe(exe_name)
+        if name and minutes > 0:
+            self._daily_budgets[name] = max(1, min(int(minutes), 720))
+            self._save_rules()
+            logger.info("Set daily budget for %s: %dm", name, self._daily_budgets[name])
+
+    def remove_daily_budget(self, exe_name: str):
+        name = self._norm_exe(exe_name)
+        if name in self._daily_budgets:
+            del self._daily_budgets[name]
+            self._warned_budget_today.discard(name)
+            self._save_rules()
+            logger.info("Removed daily budget for %s", name)
+
+    def get_daily_budgets(self) -> dict[str, dict]:
+        self._rollover_daily_usage_if_needed()
+        out: dict[str, dict] = {}
+        for exe in sorted(self._daily_budgets.keys()):
+            limit_min = self._daily_budgets[exe]
+            used_sec = self._daily_usage_seconds.get(exe, 0)
+            pct = min(100, round((used_sec / (limit_min * 60)) * 100)) if limit_min > 0 else 0
+            out[exe] = {
+                "limit_minutes": limit_min,
+                "used_seconds": used_sec,
+                "pct": pct,
+            }
+        return out
+
+    def record_app_usage(self, exe_name: str, app_name: str, seconds: int):
+        """Accumulate today's usage per executable and warn at 80% of configured budget."""
+        norm = (exe_name or "").strip().lower()
+        if not norm or seconds <= 0:
+            return
+        self._rollover_daily_usage_if_needed()
+        used = self._daily_usage_seconds.get(norm, 0) + int(seconds)
+        self._daily_usage_seconds[norm] = used
+        self._usage_dirty = True
+
+        limit_min = self._daily_budgets.get(norm)
+        if limit_min:
+            limit_sec = limit_min * 60
+            if used >= int(limit_sec * 0.8) and used < limit_sec and norm not in self._warned_budget_today:
+                self._warned_budget_today.add(norm)
+                self._show_notification(
+                    f"{app_name} · 80% Daily Limit",
+                    f"Used {used // 60}m of your {limit_min}m daily budget.",
+                )
+
+    def flush_usage_stats(self):
+        if self._usage_dirty:
+            self._save_rules()
+
     def apply_remote_blocked_sync(self, domains: list[str]):
         """Update remote blocked executables cleanly from WebSocket or HTTP sync."""
         parsed: set[str] = set()
@@ -464,14 +551,23 @@ class AppBlocker:
             should_block = True
             reason = f"{app_name} is in your blocked applications list."
 
-        # Rule 2: Strict Allowlist mode during active Focus Session
-        elif in_focus and self._focus_shield_mode == "allowlist":
+        # Rule 2: Per-app daily time budget exceeded
+        elif normalized in self._daily_budgets:
+            self._rollover_daily_usage_if_needed()
+            limit_min = self._daily_budgets[normalized]
+            used_sec = self._daily_usage_seconds.get(normalized, 0)
+            if used_sec >= limit_min * 60:
+                should_block = True
+                reason = f"Daily limit of {limit_min}m for {app_name} reached today."
+
+        # Rule 3: Strict Allowlist mode during active Focus Session
+        if not should_block and in_focus and self._focus_shield_mode == "allowlist":
             if normalized not in self._allowed_apps:
                 should_block = True
                 reason = f"Strict Focus Mode: only allowlisted study/work apps are accessible ({app_name} locked)."
 
-        # Rule 3: Blocklist Distraction Filter (when Focus Mode OR Distraction Blocker is ON)
-        elif (in_focus or self._distraction_blocker_enabled) and (
+        # Rule 4: Blocklist Distraction Filter (when Focus Mode OR Distraction Blocker is ON)
+        elif not should_block and (in_focus or self._distraction_blocker_enabled) and (
             category == "distracting" or normalized in DISTRACTING_APPS
         ):
             should_block = True

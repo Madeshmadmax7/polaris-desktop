@@ -24,8 +24,8 @@ from api_client import LifeOSClient
 from block_overlay import set_app_root
 from blocker import AppBlocker
 from command_dock import CommandDock
-from config import APP_VERSION, load_settings
-from dialogs import AppRulesDialog, QuickLogDialog, ServerConfigDialog, TodayInsightsDialog
+from config import APP_VERSION, has_pin, load_settings
+from dialogs import AppRulesDialog, PinDialog, QuickLogDialog, ServerConfigDialog, TodayInsightsDialog, ask_pin
 from main import TrackingEngine
 from tray import SystemTray
 from ws_client import PolarisWSClient
@@ -271,6 +271,10 @@ class LifeOSApp(ctk.CTk):
             self._sync_dashboard_switches()
             return False
 
+        if not from_remote and self.blocker.focus_mode and not ask_pin(self, "stop Focus Mode"):
+            self._sync_dashboard_switches()
+            return False
+
         self.blocker.stop_focus_timer(force=from_remote)
         self._sync_dashboard_switches()
 
@@ -374,6 +378,8 @@ class LifeOSApp(ctk.CTk):
         self.after(0, self.focus_force)
 
     def logout_user(self):
+        if not ask_pin(self, "sign out"):
+            return
         self.engine.stop()
         self.blocker.stop_sync()
         self.ws_client.stop()
@@ -954,7 +960,7 @@ class DashboardScreen(ctk.CTkFrame):
         ).pack(side="right")
 
         srv_row = ctk.CTkFrame(prefs_card, fg_color="transparent")
-        srv_row.pack(fill="x", padx=20, pady=(4, 14))
+        srv_row.pack(fill="x", padx=20, pady=(4, 6))
         self.lbl_endpoint = ctk.CTkLabel(
             srv_row, text=self.app.client.api_base_url,
             font=(FONT_FAMILY, 10), text_color=TEXT_DIM, anchor="w",
@@ -966,6 +972,20 @@ class DashboardScreen(ctk.CTkFrame):
             corner_radius=8, font=(FONT_FAMILY, 9, "bold"),
             command=self._open_server_dialog,
         ).pack(side="right")
+
+        pin_row = ctk.CTkFrame(prefs_card, fg_color="transparent")
+        pin_row.pack(fill="x", padx=20, pady=(2, 14))
+        self.lbl_pin_status = ctk.CTkLabel(
+            pin_row, text="", font=(FONT_FAMILY, 10), text_color=TEXT_MUTED, anchor="w"
+        )
+        self.lbl_pin_status.pack(side="left", fill="x", expand=True)
+        self.btn_pin = ctk.CTkButton(
+            pin_row, text="SET PIN", height=26, width=96,
+            fg_color="#18181b", hover_color="#27272a", text_color=TEXT_PRIMARY,
+            corner_radius=8, font=(FONT_FAMILY, 9, "bold"),
+            command=self._open_pin_dialog,
+        )
+        self.btn_pin.pack(side="right")
 
         ctk.CTkLabel(
             content, text=f"POLARIS DESKTOP AGENT v{APP_VERSION} · ALT+SPACE COMMAND DOCK",
@@ -1023,6 +1043,12 @@ class DashboardScreen(ctk.CTkFrame):
             else "ON BLOCK: CLOSE APP"
         )
         self.btn_enforce_mode.configure(text=action_label)
+        if has_pin():
+            self.lbl_pin_status.configure(text="Parental / Self-Lock PIN: Enabled", text_color=GREEN)
+            self.btn_pin.configure(text="MANAGE PIN")
+        else:
+            self.lbl_pin_status.configure(text="Parental / Self-Lock PIN: Off", text_color=TEXT_DIM)
+            self.btn_pin.configure(text="ENABLE PIN")
 
     def update_remote_metrics(self, today: dict | None, streak: dict | None):
         if today:
@@ -1089,10 +1115,18 @@ class DashboardScreen(ctk.CTkFrame):
             self.app.stop_focus()
 
     def _toggle_distraction_blocker(self):
-        self.app.blocker.distraction_blocker_enabled = (self.dist_blocker_var.get() == "on")
+        next_val = (self.dist_blocker_var.get() == "on")
+        if not next_val and not ask_pin(self.app, "disable Distraction Blocker"):
+            self.dist_blocker_var.set("on")
+            return
+        self.app.blocker.distraction_blocker_enabled = next_val
 
     def _toggle_strict_lock(self):
-        self.app.blocker.strict_lock = (self.strict_lock_var.get() == "on")
+        next_val = (self.strict_lock_var.get() == "on")
+        if not next_val and self.app.blocker.focus_mode and not ask_pin(self.app, "disable Strict Lock"):
+            self.strict_lock_var.set("on")
+            return
+        self.app.blocker.strict_lock = next_val
         self.sync_control_states()
 
     def _toggle_redact(self):
@@ -1119,7 +1153,12 @@ class DashboardScreen(ctk.CTkFrame):
             self.add_app_entry.delete(0, "end")
 
     def _open_rules_dialog(self):
+        if not ask_pin(self.app, "edit App Rules & Budgets"):
+            return
         AppRulesDialog(self.app, self.app.blocker, on_updated=self.sync_control_states)
+
+    def _open_pin_dialog(self):
+        PinDialog(self.app, mode="set", on_changed=self.sync_control_states)
 
     def _open_server_dialog(self):
         def _on_saved(url: str):
