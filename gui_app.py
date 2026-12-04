@@ -24,7 +24,7 @@ from api_client import LifeOSClient
 from block_overlay import set_app_root
 from blocker import AppBlocker
 from command_dock import CommandDock
-from config import APP_VERSION, has_pin, load_settings
+from config import APP_VERSION, has_pin, load_settings, save_settings
 from dialogs import AppRulesDialog, PinDialog, QuickLogDialog, ServerConfigDialog, TodayInsightsDialog, ask_pin
 from main import TrackingEngine
 from tray import SystemTray
@@ -186,7 +186,16 @@ class LifeOSApp(ctk.CTk):
         self._current_frame = None
         self.today_summary: dict | None = None
         self.streak_info: dict | None = None
+        self.active_plan_summary: dict | None = None
+        self.daily_quests: list[dict] = []
+        self.gamification_profile: dict | None = None
         self._idle_dialog: QuickLogDialog | None = None
+        self._notif_stop_event = threading.Event()
+        self._notif_thread: threading.Thread | None = None
+        self._notif_lock = threading.Lock()
+        self._seen_notification_ids: list[str] = list(
+            load_settings().get("seen_notification_ids") or []
+        )[-100:]
 
         set_app_root(self)
         self.command_dock = CommandDock(self, self._handle_dock_command)
@@ -195,6 +204,11 @@ class LifeOSApp(ctk.CTk):
             keyboard.add_hotkey("alt+space", self._on_hotkey)
         except Exception as e:
             print("Warning: Failed to bind alt+space hotkey:", e)
+
+        try:
+            keyboard.add_hotkey("ctrl+alt+f", self._on_focus_hotkey)
+        except Exception as e:
+            print("Warning: Failed to bind ctrl+alt+f hotkey:", e)
 
         # Verify session in background so window appears instantly
         self._show_loading()
@@ -224,6 +238,23 @@ class LifeOSApp(ctk.CTk):
     def _on_hotkey(self):
         if self.client.is_authenticated:
             self.after(0, self.command_dock.toggle)
+
+    def _on_focus_hotkey(self):
+        if self.client.is_authenticated:
+            self._safe_after(self._toggle_focus_shortcut)
+
+    def _toggle_focus_shortcut(self):
+        if not self.client.is_authenticated:
+            return
+        if self.blocker.focus_mode:
+            self.stop_focus()
+        else:
+            mins = (
+                self._current_frame.selected_duration
+                if isinstance(self._current_frame, DashboardScreen) and self._current_frame.winfo_exists()
+                else 25
+            )
+            self.start_focus(mins)
 
     # ── Shared Focus & Tracking Actions ──────────────────────
 
@@ -353,13 +384,106 @@ class LifeOSApp(ctk.CTk):
     def _fetch_today_metrics(self):
         today = self.client.get_today_summary()
         streak = self.client.get_streak()
+        plans = self.client.get_study_plans()
+        quests = self.client.get_quests()
+        profile = self.client.get_gamification_profile()
+
+        plan_summary = None
+        if plans:
+            active_plan = plans[0]
+            plan_id = str(active_plan.get("id") or "")
+            progress = self.client.get_study_plan_progress(plan_id) if plan_id else None
+            chapters = (active_plan.get("plan_data") or {}).get("chapters") or []
+            prog_chapters = (progress or {}).get("chapters") or []
+            total_ch = int((progress or {}).get("total_chapters") or len(chapters))
+            completed_ch = int((progress or {}).get("completed_chapters") or 0)
+            next_chapter = None
+            for ch in prog_chapters:
+                if not ch.get("is_completed"):
+                    next_chapter = ch.get("chapter_title") or ch.get("youtube_title")
+                    break
+            if not next_chapter and chapters:
+                idx = min(completed_ch, len(chapters) - 1)
+                ch_obj = chapters[idx] if isinstance(chapters[idx], dict) else {}
+                next_chapter = ch_obj.get("title") or ch_obj.get("topic") or active_plan.get("goal")
+            plan_summary = {
+                "id": plan_id,
+                "title": active_plan.get("title") or active_plan.get("goal") or "Active Study Plan",
+                "completed_chapters": completed_ch,
+                "total_chapters": total_ch,
+                "next_chapter": next_chapter or "",
+                "quiz_unlocked": bool((progress or {}).get("quiz_unlocked") or active_plan.get("quiz_unlocked")),
+            }
+
         self.today_summary = today
         self.streak_info = streak
+        self.active_plan_summary = plan_summary
+        self.daily_quests = quests or []
+        self.gamification_profile = profile
         self._safe_after(self._apply_today_metrics)
 
     def _apply_today_metrics(self):
         if isinstance(self._current_frame, DashboardScreen) and self._current_frame.winfo_exists():
-            self._current_frame.update_remote_metrics(self.today_summary, self.streak_info)
+            self._current_frame.update_remote_metrics(
+                self.today_summary,
+                self.streak_info,
+                self.active_plan_summary,
+                self.daily_quests,
+                self.gamification_profile,
+            )
+
+    def _start_notification_poller(self):
+        if self._notif_thread and self._notif_thread.is_alive():
+            return
+        self._notif_stop_event.clear()
+        self._notif_thread = threading.Thread(target=self._notification_poll_loop, daemon=True)
+        self._notif_thread.start()
+
+    def _stop_notification_poller(self):
+        self._notif_stop_event.set()
+        self._notif_thread = None
+
+    def _notification_poll_loop(self):
+        # Short initial delay so login UI finishes settling first
+        if self._notif_stop_event.wait(3):
+            return
+        while not self._notif_stop_event.is_set():
+            if self.client.is_authenticated:
+                try:
+                    self._poll_notifications_once()
+                except Exception:
+                    pass
+            if self._notif_stop_event.wait(60):
+                break
+
+    def _poll_notifications_once(self):
+        payload = self.client.get_notifications(limit=20)
+        if not payload:
+            return
+        items = payload.get("notifications") or []
+        to_notify: list[tuple[str, str]] = []
+        changed = False
+        with self._notif_lock:
+            seen_set = set(self._seen_notification_ids)
+            for item in items:
+                nid = str(item.get("id") or "")
+                if not nid or nid in seen_set:
+                    continue
+                self._seen_notification_ids.append(nid)
+                seen_set.add(nid)
+                changed = True
+                if not item.get("is_read") and len(to_notify) < 3:
+                    to_notify.append((
+                        str(item.get("title") or "POLARIS Notification"),
+                        str(item.get("message") or ""),
+                    ))
+            if changed:
+                self._seen_notification_ids = self._seen_notification_ids[-100:]
+                cfg = load_settings()
+                cfg["seen_notification_ids"] = list(self._seen_notification_ids)
+                save_settings(cfg)
+        for title, msg in to_notify:
+            AppBlocker._show_notification(title, msg)
 
     @staticmethod
     def _open_web_app():
@@ -380,15 +504,20 @@ class LifeOSApp(ctk.CTk):
     def logout_user(self):
         if not ask_pin(self, "sign out"):
             return
+        self._stop_notification_poller()
         self.engine.stop()
         self.blocker.stop_sync()
         self.ws_client.stop()
         self.client.logout()
         self.today_summary = None
         self.streak_info = None
+        self.active_plan_summary = None
+        self.daily_quests = []
+        self.gamification_profile = None
         self._show_login()
 
     def _quit(self):
+        self._stop_notification_poller()
         self.engine.stop()
         self.blocker.stop_sync()
         self.ws_client.stop()
@@ -444,6 +573,7 @@ class LifeOSApp(ctk.CTk):
         self.ws_client.start()
         self.tray.start()
         self._schedule_today_refresh()
+        self._start_notification_poller()
 
 
 # ══════════════════════════════════════════════════════════════
@@ -915,6 +1045,54 @@ class DashboardScreen(ctk.CTkFrame):
         self.stat_dist = self._make_stat_card(stats_grid, "DISTRACTING", "0m", RED, 1)
         self.stat_neut = self._make_stat_card(stats_grid, "NEUTRAL", "0m", NEUTRAL_CLR, 2)
 
+        # ── Active Study Plan & Daily Quests Card ───
+        learn_card = ctk.CTkFrame(
+            content, fg_color=CARD, corner_radius=20, border_width=1, border_color=CARD_BORDER
+        )
+        learn_card.pack(fill="x", padx=20, pady=(14, 0))
+
+        learn_hdr = ctk.CTkFrame(learn_card, fg_color="transparent")
+        learn_hdr.pack(fill="x", padx=20, pady=(14, 4))
+        ctk.CTkLabel(
+            learn_hdr, text="STUDY PLAN & QUESTS",
+            font=(FONT_FAMILY, 8, "bold"), text_color=TEXT_DIM, anchor="w",
+        ).pack(side="left")
+        ctk.CTkButton(
+            learn_hdr, text="REFRESH", height=22, width=62,
+            fg_color="#18181b", hover_color="#27272a", text_color=TEXT_MUTED,
+            corner_radius=8, font=(FONT_FAMILY, 8, "bold"),
+            command=self.app._schedule_today_refresh,
+        ).pack(side="right", padx=(6, 0))
+        self.lbl_xp_badge = ctk.CTkLabel(
+            learn_hdr, text="LVL -- · -- XP",
+            font=(FONT_FAMILY, 9, "bold"), text_color=AMBER, anchor="e",
+        )
+        self.lbl_xp_badge.pack(side="right")
+
+        self.lbl_study_title = ctk.CTkLabel(
+            learn_card, text="Loading active study plan...",
+            font=(FONT_FAMILY, 12, "bold"), text_color=TEXT_PRIMARY, anchor="w",
+            wraplength=330, justify="left",
+        )
+        self.lbl_study_title.pack(fill="x", padx=20, pady=(2, 2))
+
+        self.lbl_study_sub = ctk.CTkLabel(
+            learn_card, text="Syncing chapters from Polaris",
+            font=(FONT_FAMILY, 10), text_color=TEXT_MUTED, anchor="w",
+            wraplength=330, justify="left",
+        )
+        self.lbl_study_sub.pack(fill="x", padx=20, pady=(0, 6))
+
+        self.study_progress_bar = ctk.CTkProgressBar(
+            learn_card, height=5, corner_radius=3,
+            fg_color="#18181b", progress_color=GREEN,
+        )
+        self.study_progress_bar.pack(fill="x", padx=20, pady=(0, 8))
+        self.study_progress_bar.set(0)
+
+        self.quests_list_frame = ctk.CTkFrame(learn_card, fg_color="transparent")
+        self.quests_list_frame.pack(fill="x", padx=20, pady=(0, 12))
+
         # ── Preferences & Endpoint Card ───
         prefs_card = ctk.CTkFrame(
             content, fg_color=CARD, corner_radius=20, border_width=1, border_color=CARD_BORDER
@@ -988,12 +1166,18 @@ class DashboardScreen(ctk.CTkFrame):
         self.btn_pin.pack(side="right")
 
         ctk.CTkLabel(
-            content, text=f"POLARIS DESKTOP AGENT v{APP_VERSION} · ALT+SPACE COMMAND DOCK",
+            content, text=f"POLARIS DESKTOP AGENT v{APP_VERSION} · ALT+SPACE DOCK · CTRL+ALT+F FOCUS",
             font=(FONT_FAMILY, 7, "bold"), text_color=TEXT_DIM,
         ).pack(pady=(6, 14))
 
         self.sync_control_states()
-        self.update_remote_metrics(self.app.today_summary, self.app.streak_info)
+        self.update_remote_metrics(
+            self.app.today_summary,
+            self.app.streak_info,
+            self.app.active_plan_summary,
+            self.app.daily_quests,
+            self.app.gamification_profile,
+        )
         self._tick()
 
     def _make_stat_card(self, parent, title, value, color, col):
@@ -1050,7 +1234,14 @@ class DashboardScreen(ctk.CTkFrame):
             self.lbl_pin_status.configure(text="Parental / Self-Lock PIN: Off", text_color=TEXT_DIM)
             self.btn_pin.configure(text="ENABLE PIN")
 
-    def update_remote_metrics(self, today: dict | None, streak: dict | None):
+    def update_remote_metrics(
+        self,
+        today: dict | None,
+        streak: dict | None,
+        study_plan: dict | None = None,
+        quests: list[dict] | None = None,
+        profile: dict | None = None,
+    ):
         if today:
             score = today.get("productivity_score")
             prod_min = today.get("productive_minutes")
@@ -1062,6 +1253,55 @@ class DashboardScreen(ctk.CTkFrame):
             cur = streak.get("current_streak")
             if cur is not None:
                 self.today_streak_lbl.configure(text=f"{int(cur)}d")
+
+        if profile:
+            lvl = int(profile.get("level") or 1)
+            xp = int(profile.get("total_xp") or 0)
+            self.lbl_xp_badge.configure(text=f"LVL {lvl} · {xp} XP")
+        else:
+            self.lbl_xp_badge.configure(text="LVL -- · -- XP")
+
+        if study_plan:
+            done = int(study_plan.get("completed_chapters") or 0)
+            total = int(study_plan.get("total_chapters") or 0)
+            ratio = min(1.0, done / total) if total > 0 else 0.0
+            self.lbl_study_title.configure(text=study_plan.get("title") or "Active Study Plan")
+            next_ch = study_plan.get("next_chapter") or ""
+            if study_plan.get("quiz_unlocked") or (total > 0 and done >= total):
+                sub = f"{done}/{total} chapters · All complete! Quiz unlocked"
+            elif next_ch:
+                sub = f"{done}/{total} chapters · Next: {next_ch}"
+            else:
+                sub = f"{done}/{total} chapters completed"
+            self.lbl_study_sub.configure(text=sub)
+            self.study_progress_bar.set(ratio)
+        else:
+            self.lbl_study_title.configure(text="No active study plan")
+            self.lbl_study_sub.configure(text="Create a roadmap on Polaris Web to track chapters here.")
+            self.study_progress_bar.set(0)
+
+        for w in self.quests_list_frame.winfo_children():
+            w.destroy()
+        quest_items = quests or []
+        if not quest_items:
+            ctk.CTkLabel(
+                self.quests_list_frame, text="No daily quests synced yet.",
+                font=(FONT_FAMILY, 9), text_color=TEXT_DIM, anchor="w",
+            ).pack(fill="x", pady=1)
+        else:
+            for q in quest_items[:3]:
+                done = bool(q.get("is_completed"))
+                cur_val = int(q.get("current_value") or 0)
+                tgt_val = max(1, int(q.get("target_value") or 1))
+                xp_rew = int(q.get("xp_reward") or 0)
+                prefix = "[DONE]" if done else f"[{cur_val}/{tgt_val}]"
+                txt = f"{prefix} {q.get('title', 'Quest')} (+{xp_rew} XP)"
+                ctk.CTkLabel(
+                    self.quests_list_frame, text=txt,
+                    font=(FONT_FAMILY, 9, "bold" if done else "normal"),
+                    text_color=GREEN if done else TEXT_MUTED,
+                    anchor="w",
+                ).pack(fill="x", pady=1)
 
     def _select_duration(self, mins: int):
         self.selected_duration = mins

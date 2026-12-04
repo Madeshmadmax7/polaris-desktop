@@ -102,7 +102,7 @@ class CommandDock(ctk.CTkToplevel):
         ctk.CTkFrame(self.container, fg_color="#18181b", height=1).pack(fill="x")
         ctk.CTkLabel(
             self.container,
-            text="ALT + SPACE to toggle",
+            text="ALT+SPACE Dock  ·  CTRL+ALT+F Focus",
             font=(FONT_FAMILY, 9, "bold"),
             text_color="#27272a"
         ).pack(pady=8)
